@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
-import { extractFieldsAuto, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isBaseInfoField, looksLikeFabrication, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle } from './lib/ai';
+import { extractFieldsAuto, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -34,10 +34,10 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.19';
+const APP_VER = 'v6.20';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
-const CACHE_VER = 10;
+const CACHE_VER = 11;
 
 /** 把 js-sdk 字段描述（可能为 {content:[{text}]} 或字符串）提取为纯文本提示词 */
 function descToText(d: any): string {
@@ -114,10 +114,17 @@ async function writeFields(
       v = normalizeSpecialFieldValue(tf.name, v);
       if (!v.trim()) { emptyCount += 1; continue; }
       if (isDescriptionEcho(v, tf.description)) { echoCount += 1; continue; }
-      // "无"（英文标题）等合法终值直接写入；真正无效的值（未提及/拒答/模板残留）不写入
-      // v6.15.1：传入「基础信息」做跨字段校验；v6.16：传入原文 References 做相关文献正向校验
-      const extra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' };
+      // v6.20：构造跨字段校验上下文（基础信息 + References + 同伴字段）
+      const peerFields: Record<string, string> = {};
+      for (const k of Object.keys(fields)) {
+        if (k !== tf.name && fields[k]) peerFields[k] = String(fields[k]);
+      }
+      const extra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields };
+      // v6.20：中文题目/中文标题字段若直接复制英文标题（含英文且无中文）→ 强制清空触发重提
+      if (isChineseTitleField(tf.name) && /[a-zA-Z]/.test(v) && !/[\u4e00-\u9fa5]/.test(v)) { emptyCount += 1; continue; }
       if (!isFieldValueValid(tf.name, v, undefined, extra)) { emptyCount += 1; continue; }
+      // v6.20：学术对话字段若与未来方向/关键发现/基础信息/核心论点高度重合 → 串味清空
+      if (isAcademicDialogueField(tf.name) && looksLikeDialogueCrossTalk(tf.name, v, peerFields)) { emptyCount += 1; continue; }
       // v6.16.3：写表前最终兜底清洗，宁缺勿滥
       v = hardRejectGarbage(tf.name, v);
       // v6.16.6：关键词按分隔符切分后逐条过滤元数据片段
@@ -152,14 +159,22 @@ async function writeFields(
       let hasNew = false;
       if (key != null && fields[key] != null) {
         const nv = normalizeSpecialFieldValue(tf.name, String(fields[key])).trim();
-        hasNew = nv !== '' && isFieldValueValid(tf.name, nv, undefined, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' });
+        const peerFields: Record<string, string> = {};
+        for (const k2 of Object.keys(fields)) {
+          if (k2 !== tf.name && fields[k2]) peerFields[k2] = String(fields[k2]);
+        }
+        hasNew = nv !== '' && isFieldValueValid(tf.name, nv, undefined, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields });
       }
       if (hasNew) continue; // 本次有有效值已正常写入，无需清理
       const rec = await table.getRecordById(job.recordId);
       const cur = rec.fields[tf.fieldId];
       const curStr = (Array.isArray(cur) ? cur.map((s: any) => s?.text ?? s ?? '').join('') : String(cur ?? '')).trim();
       if (!curStr) continue;
-      const cleanExtra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' };
+      const cleanPeerFields: Record<string, string> = {};
+      for (const k2 of Object.keys(fields)) {
+        if (k2 !== tf.name && fields[k2]) cleanPeerFields[k2] = String(fields[k2]);
+      }
+      const cleanExtra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: cleanPeerFields };
       let curLooksGarbage = !isFieldValueValid(tf.name, curStr, tf.description, cleanExtra)
         || (titleNeedsRecheck(tf.name, curStr) && !titlesTrusted)
         || !hardRejectGarbage(tf.name, curStr)
@@ -185,7 +200,7 @@ async function writeFields(
         const altKey = Object.keys(fields).find((k) => k.trim().toLowerCase() === titleCnAltField.name.trim().toLowerCase());
         const altV = altKey ? fields[altKey] : undefined;
         const altS = altV == null ? '' : String(altV).trim();
-        if (altS && isFieldValueValid(titleCnAltField.name, altS, titleCnAltField.description, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) {
+        if (altS && isFieldValueValid(titleCnAltField.name, altS, titleCnAltField.description, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: {} })) {
           await table.setCellValue(titleCnField.fieldId, job.recordId, altS);
           successCount += 1;
         }

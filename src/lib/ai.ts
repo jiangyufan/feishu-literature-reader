@@ -210,6 +210,12 @@ export function isEnglishTitleField(fieldName: string): boolean {
   return n.includes('英文标题') || n.includes('英文题名') || /english\s*title|original\s*title/i.test(n);
 }
 
+/** 是否为「中文标题/中文题目」字段：外文文献必须翻译成中文填入 */
+export function isChineseTitleField(fieldName: string): boolean {
+  const n = (fieldName || '').trim().toLowerCase();
+  return n.includes('中文标题') || n.includes('中文题目') || /chinese\s*title|chinese\s*topic/i.test(n);
+}
+
 /** 是否为标题类字段（英文标题/中文标题/中文题目等）：提取质量要求最高 */
 export function isTitleField(fieldName: string): boolean {
   const n = (fieldName || '').trim().toLowerCase();
@@ -232,6 +238,12 @@ export function isAbstractField(fieldName: string): boolean {
 export function isRelatedWorkField(fieldName: string): boolean {
   const n = (fieldName || '').trim().toLowerCase();
   return n.includes('相关文献') || n.includes('参考文献') || /related\s*work|references?\b/i.test(n);
+}
+
+/** 是否为「学术对话」类字段：描述本文与哪些研究/理论/流派形成对话/争议/延续 */
+export function isAcademicDialogueField(fieldName: string): boolean {
+  const n = (fieldName || '').trim().toLowerCase();
+  return n.includes('学术对话') || n.includes('学术争鸣') || /academic\s*dialogue/i.test(n);
 }
 
 /** 判断值是否是 AI 的"搜索式编造/操作指引"垃圾（如"根据您的要求，我通过“文章标题”搜索…"、"以下信息是虚构"）。
@@ -633,12 +645,17 @@ export function looksLikeMetadataDump(fieldName: string, v: string): boolean {
     if (/上海书画出版社|公共艺术研究丛书|artnodes期刊|universitat\s+oberta\s+de\s+catalunya|dortmund\s+university|dortmund\s+university\s+of\s+applied\s+science|uoc|加泰罗尼亚开放大学|多特蒙德应用科学与艺术大学/i.test(s)) return true;
     // v6.19：关键词里出现数据库名/ISSN/丛书/长机构名
     if (/\bissn\b|\bscopus\b|\bweb\s+of\s+science\b|\bweb\s+of\s+knowledge\b|中国公共艺术|上海书画出版社/i.test(s)) return true;
+    // v6.20：关键词里出现通用"数据库"词、或期刊名+数据库组合（如"Scopus数据库"）
+    if (/数据库|知网|万方|维普|cnki|ei\s*compendex|pubmed|ieee\s*xplore/.test(s)) return true;
   }
   if (isAbstractField(fieldName)) {
     // 摘要堆题录：期刊+卷/文章编号，或 作者+单位/年份，或"本文为发表于…"
     if ((hasJournal && (hasVol || hasYear)) || (hasAuthorMeta && (hasAffil || hasYear))) return true;
-    // "本文为发表于 X 期刊 Y 期" / "本文发表于 X 期刊" / "该文献为..." 等开头陈述 → 题录复述
-    if (/^(本文|文章|本研究|该文|该研究|该文献|此文献)[是为]?\s*(?:发表|出版|刊载|刊于|载于|收录|来自)/iu.test(s)) return true;
+    // v6.20：摘要开头出现题录/版权页复述句 → 直接判无效
+    // 覆盖：本论文题为/本文题为/该文献为/本文为/本书为/此文为/《X》为...所著/出版/发表于/刊载于
+    if (/^(?:本论文|本文|本文章|该文|该文献|该论文|此书|本书|该著作|此著作|此文献)\s*(?:题为|为|是)?\s*[《"]?[^《"》\n]{0,120}[》"]?\s*(?:由|作者为|著者|发表于|出版于|刊载于|收录于|载于)/iu.test(s)) return true;
+    if (/^(?:[\u4e00-\u9fa5A-Za-z\s·.'’-]{2,60}所著的)?《[^》]+》\s*(?:是|为)?\s*[^。]{0,60}(?:所著|出版|发表于|刊载于|由.*出版|由.*编写)/i.test(s)) return true;
+    if (/^(?:[\u4e00-\u9fa5A-Za-z\s·.'’-]{2,60}等?)\s*(?:发表于|出版于|刊载于|收录于|载于)/iu.test(s)) return true;
     // v6.16.5：摘要里出现书名号《期刊/书名》+ 年份 + 卷/期/文章编号/页码 → 题录复述
     if (/《[^》]+》\s*\d{4}年?\s*第?\s*\d+\s*[卷期](?:，|,)?\s*(?:文章编号|页码|pp\.)/.test(s)) return true;
     if (/《[^》]+》\s*\(\d{4}\)\s*[:：]?\s*\d{4,}/.test(s)) return true;
@@ -669,6 +686,33 @@ export function looksLikeBaseInfoDump(fieldName: string, v: string, baseInfo: st
   return false;
 }
 
+/** v6.20：学术对话字段是否串味（与未来方向/关键发现/基础信息/核心论点高度重合）。
+ *  学术对话应描述"本文与哪些研究/理论/学者/流派形成对话/争议/延续"，而不是复述研究发现或基础信息。 */
+export function looksLikeDialogueCrossTalk(fieldName: string, v: string, peerFields: Record<string, string>): boolean {
+  if (!isAcademicDialogueField(fieldName) || !v) return false;
+  const a = normalizeText(v);
+  if (!a || a.length < 8) return false;
+  // 与这些字段高度重合 → 串味
+  const compareKeys = ['关键发现', '未来方向', '未来选题', '基础信息', '文章信息', '核心论点', '文献总结', '研究结论', '研究目标'];
+  for (const key of compareKeys) {
+    const peer = peerFields[key];
+    if (!peer) continue;
+    const b = normalizeText(peer);
+    if (!b || b.length < 8) continue;
+    // 互相为子串
+    if (a.length >= b.length) {
+      if (a.includes(b)) return true;
+    } else {
+      if (b.includes(a)) return true;
+    }
+    // 前 80 字符重合（常见：AI 把未来方向/关键发现开头一段填进学术对话）
+    const prefixA = a.slice(0, 80);
+    const prefixB = b.slice(0, 80);
+    if (prefixA && prefixB && (prefixB.includes(prefixA) || prefixA.includes(prefixB))) return true;
+  }
+  return false;
+}
+
 /** 字段值是否为有效终值（可直接写入表格 / 视为"已提取"）。
  * 注意：「英文标题」的"无"是合法终值（确实没有英文标题），不能再当成空值反复重提。
  * 注意：「作者」字段返回"无"/"未提及" → 无效，文章必有作者，必须重提。 */
@@ -676,13 +720,15 @@ export function isFieldValueValid(
   fieldName: string,
   v: string | null | undefined,
   description = '',
-  extra?: { baseInfo?: string; referencesText?: string }
+  extra?: { baseInfo?: string; referencesText?: string; peerFields?: Record<string, string> }
 ): boolean {
   const s = v == null ? '' : (typeof v === 'string' ? v : String(v)).trim();
   if (!s) return false;
   // 作者字段："无" 不是合法值（论文/专著首页必有作者），空值/占位符也不行
   if (isAuthorField(fieldName) && (s === '无' || isEmptyValue(s) || isTemplateResidue(s))) return false;
   if (isEnglishTitleField(fieldName) && s === '无') return true;
+  // v6.20：中文题目/中文标题字段必须含中文，若出现英文原文（无中文字符）→ 无效，触发重翻
+  if (isChineseTitleField(fieldName) && /[a-zA-Z]/.test(s) && !/[\u4e00-\u9fa5]/.test(s)) return false;
   // 标题类字段返回了引文/出处串（AI 把引用格式当标题）→ 无效
   if (isTitleField(fieldName) && looksLikeCitation(s)) return false;
   // 标题类字段：与 baseInfo 里的"专题节点/特刊名"重合 → 不是论文本身的标题
@@ -696,6 +742,8 @@ export function isFieldValueValid(
   if (looksLikeMetadataDump(fieldName, s)) return false;
   // 摘要只是「基础信息」的复述（与基础信息高度重合）→ 无效，触发重提
   if (extra?.baseInfo && looksLikeBaseInfoDump(fieldName, s, extra.baseInfo)) return false;
+  // v6.20：学术对话字段如果与未来方向/关键发现/基础信息/核心论点高度重合 → 串味，无效
+  if (isAcademicDialogueField(fieldName) && extra?.peerFields && looksLikeDialogueCrossTalk(fieldName, s, extra.peerFields)) return false;
   if (description && isDescriptionEcho(s, description)) return false;
   return true;
 }
@@ -770,9 +818,14 @@ function buildPrompt(text: string, fields: TargetField[]): { system: string; use
   const rwRule = rwFields.length
     ? `\n- ${rwFields.map((f) => `「${f.name}」`).join('、')}：只准从文末的 "References" 或 "参考文献" 列表里挑选 3-5 条最相关的条目，逐条一行原样著录（作者. 标题. 出处. 年份），每条独立一行，严禁编造列表中不存在的文献。你手上就是全文，禁止联网搜索、禁止插入任何超链接、禁止用 "Google Scholar" / "Wikipedia" / "ResearchGate" / "Amazon" / "豆瓣" / "博客" 等外部资源凑数；没有 "References" 或 "参考文献" 栏的专著/教材只填 "未提及" 一个词，不要列出任何书目推荐或外部网址。`
     : '';
+  // v6.20：学术对话字段独立规则
+  const adFields = fields.filter((f) => isAcademicDialogueField(f.name));
+  const adRule = adFields.length
+    ? `\n- ${adFields.map((f) => `「${f.name}」`).join('、')}：描述本文与哪些已有研究、理论、学者或学术流派形成对话、争议、延续或批评关系；可以写“本文延续了X学派对Y问题的讨论”“本文与Z研究在W观点上形成对话/分歧”。严禁把本研究自己的研究发现、未来方向、基础信息、核心论点、文献总结等内容当作学术对话填入；若文中没有明确学术对话语境，只填 "未提及"。`
+    : '';
   return {
     system: `你是一位学术文献阅读助手。下面是一份文献（论文、专著或整本书）经解析得到的全文文本，共 ${text.length} 个字符，可能存在解析噪声。请基于文本内容如实作答，禁止编造文本中没有的信息。你没有联网能力，也不需要联网——所有答案都在文本里。`,
-    user: `请从以下文献全文中提取以下字段的内容，严格输出 JSON（不要任何多余说明、不要 markdown 代码块以外的内容）。\n\n【字段列表】每个条目第一行是字段名（JSON 键名必须严格使用该字段名），第二行是该字段的提取要求：\n${fieldList}\n\n要求：\n- 提取的内容必须真实来自【文献全文】：字段值中的每个事实（人名/数据/结论）都要能在原文中找到出处，严禁凭空编造或用外部知识补齐；\n- 所有字段值用简体中文填写（英文标题/作者/期刊名等专有名词保留原文）；\n- 若某字段在文中确实无法确定，值填 "未提及"；\n- 严禁全部字段都填 "未提及"，必须先从文本中认真提取；\n- JSON 键名只能是上面【字段列表】里的字段名，不能是描述文本；\n- 字段值中严禁出现任何 [xxx]、「……」、「...」等占位符或模板残留；\n- 如果某个字段在文献中确实只有概括性描述、没有具体实质内容，请直接填 "未提及"，不要 Echo 原始描述。\n- 空值只能填 "未提及" 这一个词，严禁自己编造"未提供文献全文""无作者信息""文中未找到"之类的说明性文字作为字段值。\n- 内容要具体、有信息量：写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；字段要求里有字数上限的，在上限内尽量写充实。${etRule}${titleRule}${kwRule}${absRule}${rwRule}\n\n【文献全文】\n${text}`,
+    user: `请从以下文献全文中提取以下字段的内容，严格输出 JSON（不要任何多余说明、不要 markdown 代码块以外的内容）。\n\n【字段列表】每个条目第一行是字段名（JSON 键名必须严格使用该字段名），第二行是该字段的提取要求：\n${fieldList}\n\n要求：\n- 提取的内容必须真实来自【文献全文】：字段值中的每个事实（人名/数据/结论）都要能在原文中找到出处，严禁凭空编造或用外部知识补齐；\n- 所有字段值用简体中文填写（英文标题/作者/期刊名等专有名词保留原文）；\n- 若某字段在文中确实无法确定，值填 "未提及"；\n- 严禁全部字段都填 "未提及"，必须先从文本中认真提取；\n- JSON 键名只能是上面【字段列表】里的字段名，不能是描述文本；\n- 字段值中严禁出现任何 [xxx]、「……」、「...」等占位符或模板残留；\n- 如果某个字段在文献中确实只有概括性描述、没有具体实质内容，请直接填 "未提及"，不要 Echo 原始描述。\n- 空值只能填 "未提及" 这一个词，严禁自己编造"未提供文献全文""无作者信息""文中未找到"之类的说明性文字作为字段值。\n- 内容要具体、有信息量：写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；字段要求里有字数上限的，在上限内尽量写充实。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${adRule}\n\n【文献全文】\n${text}`,
   };
 }
 
@@ -831,17 +884,21 @@ async function callOnce(
       : '';
     // 标题类字段：只输出标题本身，严禁引文/出处串/特刊节点名/版权页串
     const titleRule = isTitleField(f.name) && !isEnglishTitleField(f.name)
-      ? `\n- 特别规则：字段名含"中文"（如中文题目/中文标题）时，必须把文献的外文标题翻译成通顺的简体中文填入；字段名不含"中文"的普通标题字段，外文文献也请翻译成通顺简体中文。标题在首页/封面最显眼、字号最大的独立一行，紧挨作者名之前或之后；论文类的标题通常不是期刊名、不是"No. 34 (July 2024)"这种刊期号、不是专题节点名、不是版权页字符串。若确实找不到本文标题，只填 "无"。`
+      ? `\n- 特别规则：字段名含"中文"（如中文题目/中文标题）时，必须把文献的外文标题翻译成通顺的简体中文填入，禁止直接复制英文原文、禁止带书名号、禁止以"无"搪塞；字段名不含"中文"的普通标题字段，外文文献也请翻译成通顺简体中文。标题在首页/封面最显眼、字号最大的独立一行，紧挨作者名之前或之后；论文类的标题通常不是期刊名、不是"No. 34 (July 2024)"这种刊期号、不是专题节点名、不是版权页字符串。若确实找不到本文标题，只填 "无"。`
       : '';
     // 关键词/摘要/相关文献的精读专项规则
     const kwRule = isKeywordField(f.name)
-      ? `\n- 特别规则：只填原文 Keywords（关键词）栏中的术语（外文关键词翻译成中文）；严禁把作者/期刊/年份/数据库名/特刊名当关键词；原文没有 Keywords 栏时只填 "未提及"。`
+      ? `\n- 特别规则：只填原文 Keywords（关键词）栏中的术语（外文关键词翻译成中文）；严禁把作者/期刊/年份/数据库名/特刊名/DOI/机构名当关键词；原文没有 Keywords 栏时只填 "未提及"。`
       : '';
     const absRule = isAbstractField(f.name)
-      ? `\n- 特别规则：概括研究内容本身（问题/方法/发现），80-200 字；严禁写作者名、期刊/出版社、投稿出版日期、ISBN 等任何元数据。`
+      ? `\n- 特别规则：概括研究内容本身（问题/方法/发现），80-200 字；严禁写作者名、期刊/出版社、投稿出版日期、ISBN、数据库名等任何元数据；严禁写成"本论文题为…发表于…"这种题录复述句。`
       : '';
     const rwRule = isRelatedWorkField(f.name)
       ? `\n- 特别规则：只准从文末 "References" / "参考文献" 列表挑 3-5 条，每条单独一行原样著录（作者. 标题. 出处. 年份）；严禁编造、严禁任何搜索指引/拒答话术/超链接；无该列表的专著只填 "未提及"，不要列 Wikipedia、Google Scholar、ResearchGate、Amazon、豆瓣 或任何外部网址。`
+      : '';
+    // v6.20：学术对话精读规则
+    const adRule = isAcademicDialogueField(f.name)
+      ? `\n- 特别规则：学术对话是指本文与哪些已有研究、理论、学者或流派形成对话/争议/延续/批评关系（如"本文延续了X学派对Y的讨论，与Z在W观点上存在分歧"）。严禁复述本文自己的研究发现、未来方向、核心论点、基础信息或文献总结。若文中没有明确学术对话语境，只填 "未提及"。`
       : '';
     // v6.14 首页锚定：标题/作者几乎总在全文最开头，把开头单独再喂一遍，防止模型在长文里"找不到"而填"无"
     // v6.17：标题/作者首页锚定范围统一扩大到 3500 字（长综述/专著封面+版权页+目录可能占较大篇幅）
@@ -850,7 +907,7 @@ async function callOnce(
       const anchorLen = 3500;
       anchorText = `\n\n【全文最开头 ${anchorLen} 字（标题和作者通常就在这里，请优先在这里定位）】\n${text.slice(0, anchorLen)}`;
     }
-    user = `请从以下文献全文中，严格按下方要求提取唯一字段「${f.name}」的内容。\n\n【本字段的提取要求】\n${desc}\n\n提取规则：\n- 用简体中文填写（专有名词如作者/期刊/机构名保留原文）；\n- 必须先通读全文、定位与该字段相关的所有信息，再综合给出最准确、最完整的答案；\n- 内容要具体、有信息量，写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；\n- 若文中确实完全没有该字段相关信息，只填 "未提及" 一个词，严禁自己编造"未提供文献全文""文中未找到"等说明性文字；\n- 答案中严禁出现 [xxx]、「……」、「...」等占位符；\n- 直接输出该字段的值（一句话或一段，无需 JSON 包裹、无需重复字段名）。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${anchorText}\n\n【文献全文】\n${text}`;
+    user = `请从以下文献全文中，严格按下方要求提取唯一字段「${f.name}」的内容。\n\n【本字段的提取要求】\n${desc}\n\n提取规则：\n- 用简体中文填写（专有名词如作者/期刊/机构名保留原文）；\n- 必须先通读全文、定位与该字段相关的所有信息，再综合给出最准确、最完整的答案；\n- 内容要具体、有信息量，写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；\n- 若文中确实完全没有该字段相关信息，只填 "未提及" 一个词，严禁自己编造"未提供文献全文""文中未找到"等说明性文字；\n- 答案中严禁出现 [xxx]、「……」、「...」等占位符；\n- 直接输出该字段的值（一句话或一段，无需 JSON 包裹、无需重复字段名）。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${anchorText}${adRule}\n\n【文献全文】\n${text}`;
   } else {
     ({ system, user } = buildPrompt(text, fields));
   }
@@ -1033,11 +1090,15 @@ export function hardRejectGarbage(fieldName: string, v: string): string {
     if (/\b97[89]\d{9,12}\b/.test(s)) return '';
     if (/版权页|出版社|出版时间|丛书|主编|副主编|字数|ISBN|DOI|版权所有|CIP/.test(s)) return '';
     if (/本书为《[^》]+》，由[^。]+著/.test(s)) return '';
+    // v6.20：摘要/关键词里出现"本论文题为/本文题为/该文献为/本文为..."等开头题录句 → 清空
+    if (/^(?:本论文|本文|本文章|该文|该文献|该论文|此书|本书|该著作|此著作|此文献)\s*(?:题为|为|是)?\s*[《"]?[^《"》\n]{0,120}[》"]?\s*(?:由|作者为|著者|发表于|出版于|刊载于|收录于|载于)/iu.test(s)) return '';
     // v6.17：摘要/关键词里出现"《书名》是...所著/出版""该文发表于 X 期刊"等版权页/题录句 → 清空
-    if (/^(?:[\u4e00-\u9fa5A-Za-z\s·.'-]{2,60}所著的)?《[^》]+》\s*(?:是|为)?\s*[^。]{0,40}(?:所著|出版|发表于|刊载于)/i.test(s)) return '';
+    if (/^(?:[\u4e00-\u9fa5A-Za-z\s·.'’-]{2,60}所著的)?《[^》]+》\s*(?:是|为)?\s*[^。]{0,60}(?:所著|出版|发表于|刊载于|由.*出版|由.*编写)/i.test(s)) return '';
     if (/^(本文|文章|本研究|该文|该研究|该文献|此文献)[是为]?\s*(?:发表|出版|刊载|刊于|载于|收录|来自)/i.test(s)) return '';
     // v6.18：更激进的开头题录句清洗
     if (/^(《[^》]+》|本书|该文|本文|本研究|该文献|此文献)\s*(?:的作者是|由\s*[^著]*著|由\s*[^出版]*出版|收录于|发表于|刊载于|出版于|由.*编写)/.test(s)) return '';
+    // v6.20：专著版权页常见句("由孙振华所著，上海书画出版社...", "《X》为...所著")
+    if (/^(?:《[^》]+》|本书|此书|该著作|此著作)?\s*(?:为|是)\s*[^。]{0,80}(?:所著|出版|发行|ISBN|字数)/.test(s)) return '';
     // 题录复述句：同时含 "书名"/"本书"/"发表"/"出版" + "作者"/"ISBN"/"出版社" 等三个以上元数据词
     const biblioMarkers = (s.match(/书名|本书|文献|发表于|刊载于|出版|作者|ISBN|出版社|DOI|卷|期|页码|字数|出版年|译名|ISSN|SCOPUS|WEB OF SCIENCE/gi) || []).length;
     if (biblioMarkers >= 3) return '';
@@ -1091,8 +1152,14 @@ export function sanitizeKeywordValue(v: string): string {
     if (/^(?:artnodes|automation\s+in\s+construction|public\s+art\s+research|公共艺术研究丛书|上海书画出版社)$/i.test(it)) continue;
     if (/universitat|university|college|institute|department|school\s+of|理工大学|应用科学与艺术大学|多特蒙德|加泰罗尼亚|瓦尔帕莱索|卡斯蒂利亚|uoc|开放大学|issn|scopus|web\s+of\s+science/i.test(it)) continue;
     if (/^(?:artistic\s+intelligence\s+vs\.?\s+artificial\s+intelligence|艺术智能与人工智能)$/i.test(it)) continue;
-    if (/marcel\s+ren[ée]\s+marburger|孙振华/i.test(it)) continue;
+    if (/marcel\s+ren[ée]\s+marburger|孙振华|pablo\s+araya|zacar[ií]as\s+grande|edison\s+atencio|jos[eé]\s+antonio/i.test(it)) continue;
     if (/10\.\d{4,}\//i.test(it)) continue;
+    // v6.20：数据库名、"数据库"后缀词、搜索平台名
+    if (/\s*数据库$|scopus|web\s+of\s+science|web\s+of\s+knowledge|cnki|知网|万方|维普|pubmed|ieee|jstor|researchgate|ssrn|arxiv/i.test(it)) continue;
+    // v6.20：特刊/专题节点名（R2: Materiology and Variantology...）
+    if (/materiology|variantology|invitation\s+to\s+dialogue|特刊|专题|栏目/i.test(it)) continue;
+    // v6.20：卷期、投稿流程
+    if (/第\s*\d+\s*[卷期]|vol\.?\s*\d+|no\.\s*\d+|投稿|接收|发表|收稿|修订/i.test(it)) continue;
     keep.push(it);
   }
   if (!keep.length) return '';
