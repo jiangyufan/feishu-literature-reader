@@ -32,7 +32,7 @@ export interface AiConfig {
   model: string;
 }
 
-// 硅基流动可用对话模型（按 2026-09-22 实测速度排序：14.7万字符单批提取
+// 硅基流动可用对话/文本模型（按 2026-09-22 实测速度排序：14.7万字符单批提取
 // DeepSeek-V4-Flash 10.7s ≪ GLM-5.2 76s ≪ Kimi-K2.7-Code 176s ≪ Qwen3.5-122B 247s）
 const SILICONFLOW_MODELS = [
   // 实测最快·推荐（排第一=默认选中）
@@ -44,10 +44,18 @@ const SILICONFLOW_MODELS = [
   'Pro/moonshotai/Kimi-K2.6',
   // 腾讯混元
   'tencent/Hy4-preview',
-  // 智谱 GLM
+  'tencent/Hunyuan-A13B-Instruct',
+  'tencent/Hunyuan-MT-7B',
+  // 智谱 GLM-5
   'zai-org/GLM-5.3',
   'zai-org/GLM-5.1',
   'Pro/zai-org/GLM-5.1',
+  // 智谱 GLM-4.5 / GLM-4
+  'zai-org/GLM-4.5V',
+  'zai-org/GLM-4.5-Air',
+  'THUDM/GLM-4-32B-0414',
+  'THUDM/GLM-Z1-9B-0414',
+  'THUDM/GLM-4-9B-0414',
   // DeepSeek
   'deepseek-ai/DeepSeek-V4-Pro',
   'Pro/deepseek-ai/DeepSeek-V3.2',
@@ -55,11 +63,13 @@ const SILICONFLOW_MODELS = [
   'Pro/deepseek-ai/DeepSeek-V3.1-Terminus',
   'deepseek-ai/DeepSeek-R1',
   'Pro/deepseek-ai/DeepSeek-R1',
+  'deepseek-ai/DeepSeek-R1-0528-Qwen3-8B',
   'deepseek-ai/DeepSeek-V3',
   'Pro/deepseek-ai/DeepSeek-V3',
+  'deepseek-ai/DeepSeek-OCR',
   // 美团
   'meituan-longcat/LongCat-2.0',
-  // 通义千问
+  // 通义千问 Qwen3
   'Qwen/Qwen3.8-27B',
   'Qwen/Qwen3.6-35B-A3B',
   'Qwen/Qwen3.6-27B',
@@ -71,6 +81,19 @@ const SILICONFLOW_MODELS = [
   'Qwen/Qwen3-32B',
   'Qwen/Qwen3-14B',
   'Qwen/Qwen3-8B',
+  'Qwen/Qwen3-Coder-30B-A3B-Instruct',
+  'Qwen/Qwen3-30B-A3B-Instruct-2507',
+  // 通义千问 Qwen3-VL（多模态，也支持文本对话）
+  'Qwen/Qwen3-VL-32B-Instruct',
+  'Qwen/Qwen3-VL-32B-Thinking',
+  'Qwen/Qwen3-VL-8B-Instruct',
+  'Qwen/Qwen3-VL-8B-Thinking',
+  'Qwen/Qwen3-VL-30B-A3B-Instruct',
+  'Qwen/Qwen3-VL-30B-A3B-Thinking',
+  // 通义千问 Qwen3-Omni（全模态，也支持文本对话）
+  'Qwen/Qwen3-Omni-30B-A3B-Instruct',
+  'Qwen/Qwen3-Omni-30B-A3B-Thinking',
+  // 通义千问 Qwen2.5
   'Qwen/Qwen2.5-72B-Instruct-128K',
   'Qwen/Qwen2.5-72B-Instruct',
   'Qwen/Qwen2.5-32B-Instruct',
@@ -79,15 +102,10 @@ const SILICONFLOW_MODELS = [
   'Pro/Qwen/Qwen2.5-7B-Instruct',
   // 阶跃星辰
   'stepfun-ai/Step-3.5-Flash',
-  // 智谱 GLM-4
-  'THUDM/GLM-4-32B-0414',
-  'THUDM/GLM-Z1-9B-0414',
-  'THUDM/GLM-4-9B-0414',
   // 字节
   'ByteDance-Seed/Seed-OSS-36B-Instruct',
   // 星火/电信
   'XingChenAGI/Xing4.0-29B',
-  // 汉仪？不是，meituan-longcat 已列
   // 蚂蚁百灵
   'inclusionAI/Ling-flash-2.0',
   'inclusionAI/Ling-mini-2.0',
@@ -123,9 +141,14 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
 /**
  * 模型下拉框显示名：给实测结论加标注
  */
-export function modelLabel(m: string): string {  if (m === 'deepseek-ai/DeepSeek-V4-Flash') return `${m}（实测最快·推荐）`;
+export function modelLabel(m: string): string {
+  if (m === 'deepseek-ai/DeepSeek-V4-Flash') return `${m}（实测最快·推荐）`;
   // 所有 Kimi K2/K3 系模型实测解码慢（单批 14.7万字符约 3 分钟），一律标注
   if (/kimi/i.test(m)) return `${m}（实测慢·约 3 分钟/批，建议用硅基流动 + DeepSeek-V4-Flash）`;
+  // 混元翻译模型专长翻译，提醒不适合通用文献提取
+  if (m === 'tencent/Hunyuan-MT-7B') return `${m}（翻译专用，不建议做提取）`;
+  // OCR 模型专长图像转文本，提醒非文献提取首选
+  if (m === 'deepseek-ai/DeepSeek-OCR') return `${m}（OCR 视觉模型，文本提取请选对话模型）`;
   return m;
 }
 
