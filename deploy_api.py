@@ -48,7 +48,7 @@ for root, dirs, files in os.walk(DIST):
 new_tree = api('POST', '/git/trees', {'tree': blobs})
 
 # 4. 创建 commit
-msg = 'deploy: v6.20.7 结构化首页解析(extractFrontMatter)接入deep模式基础信息字段/年份优先出版行/作者识别兼容连字符姓氏/CACHE_VER=14'
+msg = 'deploy: v6.20.8 英文标题串味兜底/摘要期刊相关文献frontMatter+References兜底回填/CACHE_VER=14'
 new_commit = api('POST', '/git/commits', {
     'message': msg, 'tree': new_tree['sha'], 'parents': [base_commit_sha]})
 

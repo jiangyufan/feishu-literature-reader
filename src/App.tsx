@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
-import { extractFieldsAuto, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk } from './lib/ai';
+import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.20.7';
+const APP_VER = 'v6.20.8';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -475,9 +475,17 @@ export default function App() {
         tableBaseInfoForJob = String(((rec.fields as any)['基础信息'] || (rec.fields as any)['文章信息']) ?? '').trim();
       } catch { /* ignore */ }
       // 特殊字段归一化：英文标题没有英文字母（纯中文/中文书名）→ 统一写"无"
+      const frontMatterForJob = extractFrontMatter(text);
       for (const tf of extractList) {
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === tf.name.trim().toLowerCase());
         if (k) fields[k] = normalizeSpecialFieldValue(tf.name, typeof fields[k] === 'string' ? fields[k] : String(fields[k] ?? ''));
+        // v6.20.8：英文标题串味兜底——若 frontMatter 没识别出英文标题，但模型返回的值命中其他记录的标题片段，强制改为"无"
+        if (k && isEnglishTitleField(tf.name) && !frontMatterForJob.titleEn) {
+          const v = String(fields[k] ?? '').trim();
+          if (v && v !== '无' && opts.foreignSnippets?.some((s) => s && v.toLowerCase().includes(s.toLowerCase()))) {
+            fields[k] = '无';
+          }
+        }
       }
       // 精读重试：AI 返回无效值（未提及/拒答/占位符/引文串/编造话术）的字段，改用精读模式（单字段+全文+该字段自己的提示词）再试一次。
       // 标题/关键词/摘要/相关文献是高误报字段——批量模式下 AI 容易拿元数据凑数，故这四类字段即使返回了"看似有效"的值也要复核一次（信任精读结果）。
@@ -524,6 +532,29 @@ export default function App() {
             // 高风险复核字段精读也无效 → 保留批量原值（批量结果可能仍是对的）
           }
         } catch { /* 重试失败不影响主结果 */ }
+      }
+      // v6.20.8：兜底回填——模型对摘要/期刊/相关文献可能返回空，但 frontMatter 或 References 区块已结构化解析出内容，直接利用
+      for (const tf of extractList) {
+        const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === tf.name.trim().toLowerCase());
+        const s = k ? String(fields[k] ?? '').trim() : '';
+        if (s) continue; // 已有值，不动
+        if (isAbstractField(tf.name) && frontMatterForJob.abstract) {
+          const fallbackAbs = stripFieldNamePrefix(tf.name, stripThinkTags(frontMatterForJob.abstract)).trim();
+          if (fallbackAbs && !looksLikeFabrication(fallbackAbs) && !looksLikeBaseInfoDump(tf.name, fallbackAbs, tableBaseInfoForJob || fields['基础信息'] || fields['文章信息'] || '')) {
+            fields[k || tf.name] = fallbackAbs;
+          }
+        }
+        if (isJournalField(tf.name) && frontMatterForJob.journal) {
+          const fallbackJour = stripFieldNamePrefix(tf.name, stripThinkTags(frontMatterForJob.journal)).trim();
+          if (fallbackJour) fields[k || tf.name] = fallbackJour;
+        }
+        if (isRelatedWorkField(tf.name) && referencesText && referencesText.length >= 20) {
+          const items = referencesText.split(/\r?\n/).map((x) => x.trim()).filter((x) => x.length >= 15);
+          if (items.length >= 1) {
+            const pick = items.slice(0, Math.min(5, items.length)).join('\n');
+            if (pick) fields[k || tf.name] = pick;
+          }
+        }
       }
       // 与旧缓存合并（新结果优先），缓存始终保存"目前已知最全"的字段集
       // v6.20.1：旧缓存可能含错误值（如英文中文题目/元数据摘要），只合并其中仍有效的部分
