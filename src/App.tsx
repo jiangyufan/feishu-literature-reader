@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.20.9';
+const APP_VER = 'v6.20.10';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -547,6 +547,12 @@ export default function App() {
           }
         }
         if (isJournalField(tf.name) && frontMatterForJob.journal) {
+          // v6.20.10：模型返回的期刊值可能洗后仍为空/垃圾（如 ", UOC"），要先清洗再判断是否跳过
+          const cleanedJour = sanitizeJournalValue(tf.name, s);
+          if (cleanedJour && !isEmptyValue(cleanedJour)) {
+            fields[k || tf.name] = cleanedJour;
+            continue;
+          }
           const fallbackJour = stripFieldNamePrefix(tf.name, stripThinkTags(frontMatterForJob.journal)).trim();
           if (fallbackJour && !isEmptyValue(fallbackJour)) {
             fields[k || tf.name] = fallbackJour;
@@ -554,14 +560,36 @@ export default function App() {
           }
         }
         if (isRelatedWorkField(tf.name) && referencesText && referencesText.length >= 20) {
-          // 优先取编号条目；没有编号则按行取前 3-5 条
-          const lines = referencesText.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-          const items = lines.filter((x) => x.length >= 15);
-          if (items.length >= 1) {
-            const pick = items.slice(0, Math.min(5, items.length)).join('\n');
-            if (pick) fields[k || tf.name] = pick;
+          // 判断模型返回的相关文献是否有效：非空+不是占位+清洗后条目≥2
+          const cleanedRw = sanitizeMonographRelatedWork(s, referencesText);
+          const rwItems = cleanedRw.split(/\r?\n/).filter((x) => x.trim().length >= 15);
+          const hasValidRw = cleanedRw && !isEmptyValue(cleanedRw) && rwItems.length >= 2;
+          if (!hasValidRw) {
+            // 优先取编号条目；没有编号则按行取前 3 条，并限制总长度避免表格截断
+            const lines = referencesText.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+            const items = lines.filter((x) => x.length >= 15);
+            if (items.length >= 1) {
+              let pick = '';
+              for (let i = 0; i < Math.min(3, items.length); i++) {
+                const next = pick ? pick + '\n' + items[i] : items[i];
+                if (next.length > 1000) break;
+                pick = next;
+              }
+              if (pick) fields[k || tf.name] = pick;
+            }
           }
           continue;
+        }
+        // v6.20.10：中文专著缺少 Abstract/Keywords 栏时，摘要/关键词字段直接填"未提及"，避免反复空跑
+        if (frontMatterForJob.titleCn && !frontMatterForJob.titleEn && frontMatterForJob.year) {
+          if (isAbstractField(tf.name) && !frontMatterForJob.abstract) {
+            fields[k || tf.name] = '未提及';
+            continue;
+          }
+          if (isKeywordField(tf.name) && !frontMatterForJob.keywords) {
+            fields[k || tf.name] = '未提及';
+            continue;
+          }
         }
         // v6.20.9：基础信息/文章信息字段兜底——若模型输出为空、未提及、章节简介，或缺少 frontMatter 已识别的标题/作者/年份，直接用 frontMatter 强制拼接一段结构化书目信息
         if (isBaseInfoField(tf.name)) {

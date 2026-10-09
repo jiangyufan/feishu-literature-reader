@@ -892,14 +892,15 @@ export function looksLikeBaseInfoDump(fieldName: string, v: string, baseInfo: st
   // 摘要直接以"《书名》"开头 + 作者/出版社/出版信息
   if (/^(?:《[^》]+》|"[^"]+"|[一-龥A-Za-z0-9\s·.'-]{2,60})\s*(?:为|是|由)\s*[^。]{0,120}(?:所著|出版|发表于|刊载于|ISBN|出版社|DOI|ISSN)/iu.test(raw)) return true;
   // 摘要是基础的超串/子串（摘要只是基础信息加几个字，或反之）→ 复述
-  if (a.includes(b) || b.includes(a)) return true;
+  // v6.20.10：放宽——完整 Abstract 段落本就常被整合进基础信息，只有短摘要（<80 字）完全重复基础信息时才视为复述
+  if ((a.length < 80 || b.length < 80) && (a.includes(b) || b.includes(a))) return true;
   // 字符集合 Jaccard 相似度过高（摘要几乎全是题录字符）→ 复述
   const setA = new Set(a);
   const setB = new Set(b);
   let inter = 0;
   for (const c of setA) if (setB.has(c)) inter++;
   const union = setA.size + setB.size - inter;
-  if (union > 0 && inter / union > 0.55) return true;
+  if (union > 0 && inter / union > 0.75) return true;
   // v6.20.2：摘要中出现 3 个及以上"作者/出版社/出版时间/ISBN/书名/期刊/卷期/字数"等元数据词 → 即使字符集不完全重合，也视为题录污染
   const biblioWords = (raw.match(/作者|出版社|出版时间|出版年|ISBN|ISSN|DOI|字数|丛书|主编|副主编|卷\s*\d+|第\s*\d+\s*卷|第\s*\d+\s*期|期刊|杂志|刊载|发表于|收录于|书名|本文是|本书是|该文是|本文为|本书为|该文为/igu) || []).length;
   if (biblioWords >= 3) return true;
