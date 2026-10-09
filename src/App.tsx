@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.21.0';
+const APP_VER = 'v6.21.1';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -286,6 +286,8 @@ export default function App() {
   // 自定义 OpenAI 兼容接口配置
   const [customBaseUrl, setCustomBaseUrl] = useState('');
   const [customModel, setCustomModel] = useState('');
+  // 请求并发数：TPM 配额低时调小，speed trade-off
+  const [concurrency, setConcurrency] = useState<number>(4);
   // 解析字符数统计（调试用）
   const [parsedChars, setParsedChars] = useState<number | null>(null);
   // 最近一次解析的文本质量诊断 + 样本（调试用）
@@ -339,6 +341,7 @@ export default function App() {
       }
       if (saved.customBaseUrl) setCustomBaseUrl(saved.customBaseUrl);
       if (saved.customModel) setCustomModel(saved.customModel);
+      if (saved._cfgVer === CFG_VER && typeof saved.concurrency === 'number') setConcurrency(saved.concurrency);
       // 旧版本配置（_cfgVer !== CFG_VER）不恢复 onlyEmpty，让它回到默认"不勾选"
       if (saved._cfgVer === CFG_VER && typeof saved.onlyEmpty === 'boolean') setOnlyEmpty(saved.onlyEmpty);
     } catch { /* ignore */ }
@@ -378,7 +381,7 @@ export default function App() {
   };
 
   const saveCfg = (p: ProviderId, k: string, m: string, oe: boolean) => {
-    const payload: any = { provider: p, apiKey: k, model: m, onlyEmpty: oe, _cfgVer: CFG_VER };
+    const payload: any = { provider: p, apiKey: k, model: m, onlyEmpty: oe, concurrency, _cfgVer: CFG_VER };
     if (p === 'custom') {
       payload.customBaseUrl = customBaseUrl;
       payload.customModel = customModel;
@@ -395,6 +398,7 @@ export default function App() {
       write: boolean; useCache: boolean; forceRefresh: boolean;
       effectiveFields: TargetField[]; extractMode: ExtractMode; parseLimit: number;
       onlyEmpty: boolean; onlyFields?: TargetField[]; provider: ProviderId; apiKey: string; model: string;
+      concurrency: number;
       _retried?: boolean; // v6.14：网络错误自动重试标记（防无限重试）
       foreignSnippets?: string[]; // v6.18：跨记录标题片段，用于识别串味垃圾
     }
@@ -478,7 +482,7 @@ export default function App() {
       }, 3000);
       let extractResult: ExtractResult;
       try {
-        extractResult = await extractFieldsAuto(text, extractList, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, opts.extractMode, (i, n) => { segInfo = `第 ${i}/${n} 段`; });
+        extractResult = await extractFieldsAuto(text, extractList, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, opts.extractMode, (i, n) => { segInfo = `第 ${i}/${n} 段`; }, opts.concurrency);
       } finally { clearInterval(timer); }
       const fields = extractResult.fields;
       const referencesText = extractResult.referencesText;
@@ -528,7 +532,7 @@ export default function App() {
         const recheckMsg = retryRecheck.length ? `${retryRecheck.length} 个待复核` : '';
         setState({ status: 'generating', message: `精读重试中（${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')}：${retryFields.map((f) => f.name).join('、')}），耗时与字段数成正比…` });
         try {
-          const r2 = await extractFieldsAuto(text, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single');
+          const r2 = await extractFieldsAuto(text, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single', undefined, opts.concurrency);
           const retryReferencesText = r2.referencesText || referencesText || '';
           raws = [...raws, ...r2.raws];
           for (const [k, vRaw] of Object.entries(r2.fields)) {
@@ -695,7 +699,7 @@ export default function App() {
       }
       setState({ status: 'error', message: `[${APP_VER}] ${errMsg.slice(0, 480)}`, failCount: opts.effectiveFields.length, failedFields: opts.effectiveFields.map((f) => f.name) });
     }
-  }, [attachFieldId]);
+  }, [attachFieldId, concurrency]);
 
   const run = useCallback(async () => {
     if (!tableId || !attachFieldId) { Toast.warning({ content: '请先选择数据表和附件字段' }); return; }
@@ -775,14 +779,14 @@ export default function App() {
       for (const job of jobs) {
         if (ac.signal.aborted) break;
         if (job.skipped) continue;
-        await processJob(job, table, ac, { write: true, useCache: true, forceRefresh, effectiveFields, extractMode, parseLimit, onlyEmpty: effOnlyEmpty, onlyFields: job.onlyFields, provider, apiKey, model: provider === 'custom' ? customModel : model, foreignSnippets });
+        await processJob(job, table, ac, { write: true, useCache: true, forceRefresh, effectiveFields, extractMode, parseLimit, onlyEmpty: effOnlyEmpty, onlyFields: job.onlyFields, provider, apiKey, model: provider === 'custom' ? customModel : model, concurrency, foreignSnippets });
       }
     } catch (e: any) {
       Toast.error({ content: `执行出错：${String(e?.message || e)}` });
     } finally {
       setRunning(false);
     }
-  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, onlyEmpty, targetFields, extractMode, parseLimit, skipThreshold, forceRefresh, processJob]);
+  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, concurrency, onlyEmpty, targetFields, extractMode, parseLimit, skipThreshold, forceRefresh, processJob]);
 
   const runPreExtract = useCallback(async () => {
     if (!tableId || !attachFieldId) { Toast.warning({ content: '请先选择数据表和附件字段' }); return; }
@@ -811,7 +815,7 @@ export default function App() {
       if (!jobs.length) { Toast.warning({ content: '未找到带附件的记录' }); setPrerunning(false); return; }
       for (const job of jobs) {
         if (ac.signal.aborted) break;
-        await processJob(job, table, ac, { write: false, useCache: true, forceRefresh: false, effectiveFields, extractMode, parseLimit, onlyEmpty, provider, apiKey, model: provider === 'custom' ? customModel : model });
+        await processJob(job, table, ac, { write: false, useCache: true, forceRefresh: false, effectiveFields, extractMode, parseLimit, onlyEmpty, provider, apiKey, model: provider === 'custom' ? customModel : model, concurrency });
       }
       Toast.success({ content: `后台预提取完成，已缓存 ${jobs.length} 篇；点“开始批量提取”即可秒出` });
     } catch (e: any) {
@@ -819,7 +823,7 @@ export default function App() {
     } finally {
       setPrerunning(false);
     }
-  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, onlyEmpty, targetFields, extractMode, parseLimit, processJob]);
+  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, concurrency, onlyEmpty, targetFields, extractMode, parseLimit, processJob]);
 
 
   const doneCount = recs.filter((r) => r.status === 'done').length;
@@ -966,6 +970,31 @@ export default function App() {
               { label: '完整 15 万字符（最全，较慢）', value: 150000 },
               { label: '前 4 万字符（极速，适合只要标题/作者/摘要类）', value: 40000 },
               { label: '智能分段·不限字数（长文献/书籍，自动切段补漏）', value: 0 },
+            ]}
+          />
+        </Form.Slot>
+        <Form.Slot label="请求并发数（TPM 限流时调小）">
+          <Select
+            value={concurrency}
+            onChange={(v) => setConcurrency(v as number)}
+            style={{ width: '100%' }}
+            optionList={[
+              { label: '1（最慢·最不易触发 TPM）', value: 1 },
+              { label: '2（慢·保守）', value: 2 },
+              { label: '4（默认·平衡）', value: 4 },
+              { label: '8（快·易触发 TPM）', value: 8 },
+            ]}
+          />
+        </Form.Slot>
+        <Form.Slot label="提取模式">
+          <Select
+            value={extractMode}
+            onChange={(v) => setExtractMode(v as ExtractMode)}
+            style={{ width: '100%' }}
+            optionList={[
+              { label: '精读模式（逐字段精读·最准·推荐）', value: 'single' },
+              { label: '分批模式（每批 5 个字段·均衡）', value: 'chunk' },
+              { label: '快速模式（全部字段一次提取·最快≈30秒·字段多易错）', value: 'all' },
             ]}
           />
         </Form.Slot>

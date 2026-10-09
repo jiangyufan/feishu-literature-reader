@@ -1347,12 +1347,20 @@ export type ExtractMode = 'all' | 'chunk' | 'single';
  * 按模式分批提取字段，逐批调用 AI 后合并结果。
  * 单批失败（重试 2 次后）跳过不影响其他批，全部失败才报错。
  */
+/** 判断错误是否为平台速率/TPM 限制（需要更长退避） */
+function isRateLimitError(e: any): boolean {
+  const msg = String(e?.message || e || '').toLowerCase();
+  return msg.includes('rate limit') || msg.includes('tpm') || msg.includes('too many requests')
+    || msg.includes('rate limiting') || msg.includes('request was rejected') || msg.includes('throttled');
+}
+
 export async function extractFields(
   text: string,
   fields: TargetField[],
   cfg: AiConfig,
   signal?: AbortSignal,
-  mode: ExtractMode = 'chunk'
+  mode: ExtractMode = 'chunk',
+  concurrency?: number
 ): Promise<ExtractResult & { usage: any }> {
   const CHUNK = mode === 'all' ? fields.length : mode === 'single' ? 1 : 5;
   const deep = mode === 'single';
@@ -1367,7 +1375,7 @@ export async function extractFields(
   let lastError: Error | null = null;
   let okChunks = 0;
 
-  /** 单批提取（带 2 次重试），返回是否成功 */
+  /** 单批提取（带 2 次重试），返回是否成功。rate limit 用 3/6/12 秒长退避，其他错误 1 秒。 */
   const runChunk = async (chunk: TargetField[]): Promise<boolean> => {
     for (let attempt = 0; attempt <= 2; attempt++) {
       try {
@@ -1381,14 +1389,17 @@ export async function extractFields(
       } catch (e: any) {
         if (e?.name === 'AbortError') throw e;
         lastError = e instanceof Error ? e : new Error(String(e));
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
+        if (attempt < 2) {
+          const delay = isRateLimitError(e) ? 3000 * Math.pow(2, attempt) : 1000;
+          await new Promise((r) => setTimeout(r, delay));
+        }
       }
     }
     return false;
   };
 
-  // 并行执行批次（single 模式提到 8 并发，与 all 模式总耗时接近但准确率更高）
-  const CONCURRENCY = mode === 'single' ? 8 : 4;
+  // 并行执行批次（single 模式默认 8 并发，与 all 模式总耗时接近但准确率更高；用户可通过 concurrency 调低避免 TPM）
+  const CONCURRENCY = Math.max(1, Math.min(16, concurrency || (mode === 'single' ? 8 : 4)));
   let next = 0;
   const workers = Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, async () => {
     while (next < chunks.length) {
@@ -1419,7 +1430,8 @@ export async function extractFieldsAuto(
   cfg: AiConfig,
   signal?: AbortSignal,
   mode: ExtractMode = 'chunk',
-  onProgress?: (segIndex: number, segTotal: number) => void
+  onProgress?: (segIndex: number, segTotal: number) => void,
+  concurrency?: number
 ): Promise<ExtractResult> {
   const SEG = 140000;
   const OVERLAP = 1500;
@@ -1427,7 +1439,7 @@ export async function extractFieldsAuto(
   const referencesText = extractReferencesBlock(text);
 
   if (text.length <= SEG) {
-    const r = await extractFields(text, fields, cfg, signal, mode);
+    const r = await extractFields(text, fields, cfg, signal, mode, concurrency);
     return { fields: r.fields, raws: r.raws, referencesText };
   }
 
@@ -1453,7 +1465,7 @@ export async function extractFieldsAuto(
     });
     if (!missing.length) break;
 
-    const r = await extractFields(segs[si], missing, cfg, signal, mode);
+    const r = await extractFields(segs[si], missing, cfg, signal, mode, concurrency);
     Object.assign(merged, r.fields);
     raws.push(...r.raws.map((s) => `【第 ${si + 1}/${segs.length} 段】\n${s}`));
   }
