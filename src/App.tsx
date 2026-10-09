@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
-import { extractFieldsAuto, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk } from './lib/ai';
+import { extractFieldsAuto, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.20.3';
+const APP_VER = 'v6.20.7';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -81,12 +81,16 @@ function setCache(key: string, fields: Record<string, string>) {
     const referencesText = fields['相关文献'] || fields['参考文献'] || ''; // 缓存阶段可用已提的相关文献文本近似（或空）
     for (const [k, raw] of Object.entries(fields || {})) {
       let s = normalizeSpecialFieldValue(k, String(raw ?? '')).trim();
+      // v6.20.5：去掉模型返回里常见的"字段名："前缀和解释套话
+      s = stripFieldNamePrefix(k, s);
       if (!s) continue;
       // v6.20.1：关键词缓存前先清洗，避免元数据污染缓存
       if (isKeywordField(k)) s = sanitizeKeywordValue(s);
       // v6.20.2：作者/年份字段缓存前先清洗
       if (isAuthorField(k)) s = sanitizeAuthorValue(s);
       if (isYearField(k)) s = normalizeYearValue(k, s);
+      // v6.20.4：期刊字段缓存前先清洗
+      if (isJournalField(k)) s = sanitizeJournalValue(k, s);
       if (s && isFieldValueValid(k, s, undefined, { baseInfo, referencesText })) clean[k] = s;
     }
     localStorage.setItem(key, JSON.stringify({ fields: clean, guardVer: TITLE_GUARD_VER, cacheVer: CACHE_VER, ts: Date.now() }));
@@ -106,14 +110,23 @@ async function writeFields(
 ): Promise<{ successCount: number; failCount: number; emptyCount: number; echoCount: number; existingCount: number; failedFields: string[]; clearedCount: number }> {
   let successCount = 0, failCount = 0, emptyCount = 0, echoCount = 0, existingCount = 0, clearedCount = 0;
   const failedFields: string[] = [];
+  // v6.20.6：先读取表格里已有的"基础信息"/"文章信息"字段，作为后续校验的上下文
+  //（用户说明中文题目/作者/年份/期刊/摘要/关键词由表格原生扩展从 baseInfo 生成，插件字段需要用它做参考）
+  let tableBaseInfo = '';
+  try {
+    const rec = await table.getRecordById(job.recordId);
+    tableBaseInfo = String(((rec.fields as any)['基础信息'] || (rec.fields as any)['文章信息']) ?? '').trim();
+  } catch { /* ignore */ }
   for (const tf of effectiveFields) {
     try {
       const key = Object.keys(fields).find((k) => k.trim().toLowerCase() === tf.name.trim().toLowerCase());
       let v = key ? fields[key] : undefined;
       if (v == null) { emptyCount += 1; continue; }
       v = typeof v === 'string' ? v : String(v);
-      // 兜底剥离模型推理标签（部分模型在字段值里夹带 <think>…</think>，AI 层已剥过一次，这里再保一道）
+      // 兜底剥离模型推理标签（部分模型在字段值里夹带 think 标签，AI 层已剥过一次，这里再保一道）
       v = stripThinkTags(v);
+      // v6.20.5：去掉模型返回里常见的"字段名："前缀和解释套话
+      v = stripFieldNamePrefix(tf.name, v);
       // v6.18：写表前去重复片段（如"标题 标题"）
       v = removeRepeatedSegment(v);
       // 特殊字段归一化（如英文标题：没有英文字母 → 统一写"无"）
@@ -127,7 +140,7 @@ async function writeFields(
       for (const k of Object.keys(fields)) {
         if (k !== tf.name && fields[k]) peerFields[k] = String(fields[k]);
       }
-      const extra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields };
+      const extra = { baseInfo: tableBaseInfo || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields };
       // v6.20.1：中文题目/中文标题字段若直接复制英文标题（含英文且无中文）→ 强制清空触发重提
       if (isChineseTitleField(tf.name) && /[a-zA-Z]/.test(v) && !/[\u4e00-\u9fa5]/.test(v)) { emptyCount += 1; continue; }
       if (!isFieldValueValid(tf.name, v, undefined, extra)) { emptyCount += 1; continue; }
@@ -141,6 +154,8 @@ async function writeFields(
       if (isAuthorField(tf.name)) v = sanitizeAuthorValue(v);
       // v6.20.2：年份字段写表前归一化
       if (isYearField(tf.name)) v = normalizeYearValue(tf.name, v);
+      // v6.20.4：期刊字段写表前清洗（去掉卷期年份）
+      if (isJournalField(tf.name)) v = sanitizeJournalValue(tf.name, v);
       if (isRelatedWorkField(tf.name)) v = sanitizeMonographRelatedWork(v, referencesText);
       // v6.18：命中其他记录标题片段 → 串味垃圾清空（基础信息字段除外）
       if (v && !isBaseInfoField(tf.name) && isLikelyForeignTitle(v, foreignSnippets || [])) v = '';
@@ -149,7 +164,7 @@ async function writeFields(
         const cur = (await table.getRecordById(job.recordId)).fields[tf.fieldId];
         const curStr = (Array.isArray(cur) ? cur.map((s: any) => s?.text ?? s ?? '').join('') : String(cur ?? '')).trim();
       // 已有"有效且可信"的内容才跳过：表格里未经防呆确认的标题"无"/引文串不算 → 允许用重提的正确标题覆盖
-      const curExtra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' };
+      const curExtra = { baseInfo: tableBaseInfo || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' };
       const curValid = isFieldValueValid(tf.name, curStr, tfDesc, curExtra) && !(titleNeedsRecheck(tf.name, curStr) && !titlesTrusted);
       if (curValid) { existingCount += 1; continue; }
       }
@@ -176,7 +191,7 @@ async function writeFields(
         for (const k2 of Object.keys(fields)) {
           if (k2 !== tf.name && fields[k2]) peerFields[k2] = String(fields[k2]);
         }
-        hasNew = nv !== '' && isFieldValueValid(tf.name, nv, undefined, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields });
+        hasNew = nv !== '' && isFieldValueValid(tf.name, nv, undefined, { baseInfo: tableBaseInfo || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields });
       }
       if (hasNew) continue; // 本次有有效值已正常写入，无需清理
       const rec = await table.getRecordById(job.recordId);
@@ -187,7 +202,7 @@ async function writeFields(
       for (const k2 of Object.keys(fields)) {
         if (k2 !== tf.name && fields[k2]) cleanPeerFields[k2] = String(fields[k2]);
       }
-      const cleanExtra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: cleanPeerFields };
+      const cleanExtra = { baseInfo: tableBaseInfo || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: cleanPeerFields };
       // v6.20.1：关键词旧值也做清洗，清洗后变干净了则写回而不是清空
       if (isKeywordField(tf.name)) {
         const cleanedKw = sanitizeKeywordValue(curStr);
@@ -229,7 +244,7 @@ async function writeFields(
         const altV = altKey ? fields[altKey] : undefined;
         const altS = altV == null ? '' : String(altV).trim();
         const altDesc = descToText(titleCnAltField.description).trim();
-        if (altS && isFieldValueValid(titleCnAltField.name, altS, altDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: {} })) {
+        if (altS && isFieldValueValid(titleCnAltField.name, altS, altDesc, { baseInfo: tableBaseInfo || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: {} })) {
           await table.setCellValue(titleCnField.fieldId, job.recordId, altS);
           successCount += 1;
         }
@@ -249,7 +264,7 @@ async function writeFields(
         const altV = altKey ? fields[altKey] : undefined;
         const altS = altV == null ? '' : String(altV).trim();
         const goalAltDesc = descToText(goalAltField.description).trim();
-        if (altS && isFieldValueValid(goalAltField.name, altS, goalAltDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) {
+        if (altS && isFieldValueValid(goalAltField.name, altS, goalAltDesc, { baseInfo: tableBaseInfo || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) {
           await table.setCellValue(goalField.fieldId, job.recordId, altS);
           successCount += 1;
         }
@@ -453,6 +468,12 @@ export default function App() {
       const fields = extractResult.fields;
       const referencesText = extractResult.referencesText;
       let raws = extractResult.raws;
+      // v6.20.6：精读/写表前读取表格里已有的 baseInfo，用于校验上下文
+      let tableBaseInfoForJob = '';
+      try {
+        const rec = await table.getRecordById(job.recordId);
+        tableBaseInfoForJob = String(((rec.fields as any)['基础信息'] || (rec.fields as any)['文章信息']) ?? '').trim();
+      } catch { /* ignore */ }
       // 特殊字段归一化：英文标题没有英文字母（纯中文/中文书名）→ 统一写"无"
       for (const tf of extractList) {
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === tf.name.trim().toLowerCase());
@@ -465,7 +486,7 @@ export default function App() {
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === f.name.trim().toLowerCase());
         const v = k ? fields[k] : undefined;
         const s = v == null ? '' : String(v).trim();
-        if (!isFieldValueValid(f.name, v, fDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) return true;
+        if (!isFieldValueValid(f.name, v, fDesc, { baseInfo: tableBaseInfoForJob || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) return true;
         if (isTitleField(f.name) && s === '无') return true;
         // 高误报字段：批量结果有值也要精读复核（精读带全文+专项规则，可信度更高）
         return isTitleField(f.name) || isKeywordField(f.name) || isAbstractField(f.name) || isRelatedWorkField(f.name);
@@ -475,7 +496,7 @@ export default function App() {
       const retryInvalid = retryAll.filter((f) => {
         const fDesc = descToText(f.description).trim();
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === f.name.trim().toLowerCase());
-        return !isFieldValueValid(f.name, k ? fields[k] : undefined, fDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' });
+        return !isFieldValueValid(f.name, k ? fields[k] : undefined, fDesc, { baseInfo: tableBaseInfoForJob || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' });
       });
       const retryRecheck = retryAll.filter((f) => !retryInvalid.includes(f));
       const retryFields = [...retryInvalid, ...retryRecheck].slice(0, 12);
@@ -493,7 +514,7 @@ export default function App() {
             const s = normalizeSpecialFieldValue(rf.name, (typeof vRaw === 'string' ? vRaw : String(vRaw)).trim());
             const origKey = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === k.trim().toLowerCase());
             const rfDesc = descToText(rf.description).trim();
-            if (isFieldValueValid(rf.name, s, rfDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: retryReferencesText || '' })) {
+            if (isFieldValueValid(rf.name, s, rfDesc, { baseInfo: tableBaseInfoForJob || fields['基础信息'] || fields['文章信息'] || '', referencesText: retryReferencesText || '' })) {
               // 精读结果有效 → 覆盖批量结果
               if (origKey) fields[origKey] = s; else fields[k] = s;
             } else if (retryInvalid.includes(rf)) {
@@ -508,7 +529,7 @@ export default function App() {
       // v6.20.1：旧缓存可能含错误值（如英文中文题目/元数据摘要），只合并其中仍有效的部分
       const mergedFields: Record<string, string> = { ...fields };
       if (partialCached) {
-        const baseInfo = fields['基础信息'] || fields['文章信息'] || partialCached['基础信息'] || partialCached['文章信息'] || '';
+        const baseInfo = tableBaseInfoForJob || fields['基础信息'] || fields['文章信息'] || partialCached['基础信息'] || partialCached['文章信息'] || '';
         const refText = referencesText || partialCached['相关文献'] || partialCached['参考文献'] || '';
         for (const [k, raw] of Object.entries(partialCached)) {
           if (k in mergedFields || !raw) continue;

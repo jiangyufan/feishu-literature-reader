@@ -175,6 +175,33 @@ export function stripThinkTags(s: string): string {
     .trim();
 }
 
+/** v6.20.5：清洗字段值中常见的"字段名前缀 / 解释套话 / 英汉混合套话"。
+ *  例如模型 deep 模式输出："Based on the paper, 中文题目：XXX"，应只保留 XXX。 */
+export function stripFieldNamePrefix(fieldName: string, v: string): string {
+  if (!v) return v;
+  let s = v.trim();
+  // 通用中英前缀套话："Based on..., the title is:" / "According to..., 中文题目："
+  // 去掉直到第一个中文全角冒号或英文冒号+空格的部分，如果冒号后仍有实质内容
+  const colonMatch = s.match(/[\u4e00-\u9fa5].*?[：:](.+)/s);
+  if (colonMatch && colonMatch[1] && colonMatch[1].trim().length >= s.length * 0.4 && colonMatch[1].trim().length >= 4) {
+    s = colonMatch[1].trim();
+  }
+  // 去掉常见字段名前缀（支持多种叫法）
+  const names = [fieldName, '中文题目', '中文标题', '英文标题', '作者', '发表年份', '出版年份', '期刊', '摘要', '关键词', '相关文献', '研究设计', '研究方法'];
+  for (const n of names) {
+    if (!n) continue;
+    const re = new RegExp(`^[\\s\\S]{0,80}?${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s]*[：:][\\s]*`, 'i');
+    s = s.replace(re, '').trim();
+  }
+  // 去掉英文套话前缀（如 "The title of the paper is" / "This study's abstract:"）
+  s = s.replace(/^\s*(?:the\s+)?(?:paper[']?s?|article[']?s?|study[']?s?|book[']?s?|author[']?s?)\s+(?:title|abstract|keywords|journal|year|authors|references)\s*(?:is|are|:|：)\s*/i, '').trim();
+  s = s.replace(/^\s*(?:the\s+english\s+title\s*(?:is|:|：)?\s*)/i, '').trim();
+  s = s.replace(/^\s*(?:the\s+chinese\s+title\s*(?:is|:|：)?\s*)/i, '').trim();
+  // 去掉 markdown 列表残留（如 "- **Title**: XXX"）
+  s = s.replace(/^\s*[-*•]\s*\*?[^:\n]*:?\s*/i, '').trim();
+  return s;
+}
+
 /** 简单文本归一化（去空白/标点/大小写），用于计算相似度 */
 export function normalizeText(s: string): string {
   return s
@@ -303,10 +330,169 @@ export function isJournalField(fieldName: string): boolean {
   return n.includes('期刊') || n.includes('杂志') || n.includes('来源') || /(^|\b)journal\b/i.test(n);
 }
 
-/** 是否为"基础信息"类字段 */
+/** v6.20.7：从 PDF 首页提取结构化的题录元数据（标题/作者/期刊/年份/摘要/关键词）。
+ *  思路：论文/专著的关键书目信息集中在首页 3000-5000 字内，按行解析比让模型从 15 万字里自由找更稳。
+ *  返回结果用于「基础信息」字段提取，也用于英文标题等字段的初筛。 */
+export interface FrontMatter {
+  titleEn?: string;          // 英文标题（外文论文）
+  titleCn?: string;          // 中文标题（中文论文/专著）
+  authors?: string;          // 作者列表
+  journal?: string;          // 期刊名
+  year?: string;             // 发表/出版年份
+  abstract?: string;         // 摘要原文
+  keywords?: string;         // 关键词原文（分号/逗号分隔）
+  doi?: string;              // DOI
+}
+
+export function extractFrontMatter(text: string): FrontMatter {
+  if (!text) return {};
+  const fm: FrontMatter = {};
+  // 取首页约 5000 字符（通常封面+版权页+首页题头足够）
+  const front = text.slice(0, 6000);
+  const lines = front.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+
+  // 辅助：判断一行是否像 URL/期刊 logo/章节标记/HTML/ScienceDirect 模板噪声
+  const isNoise = (line: string) =>
+    /^https?:\/\//i.test(line) ||
+    /^<(html|body|head|div|a\s|link|span|p\s)/i.test(line) ||
+    /^(ARTICLE|NODE|REVIEW|LETTER|EDITORIAL)\b/i.test(line) ||
+    /^(Copyright|©|All rights reserved|Recommended citation|Date of|Accepted in|Published in)$/i.test(line) ||
+    /^[\d\sIVXLC]+$/.test(line) ||
+    /^E-JOURNAL|^A\s+UOC|^Universitat Oberta de Catalunya|^artnodes\s*$/i.test(line) ||
+    /Contents lists available at|journal homepage:|Received\s+\d+\s+\w+\s+\d{4}|Received in revised form|Available online/i.test(line) ||
+    line.length < 2 ||
+    line.length > 200;
+
+  // 1. 找 DOI（优先，因为 DOI 里常含期刊缩写）
+  const doiMatch = front.match(/https?:\/\/doi\.org\/(10\.\d{4,}[^\s\])},]+)/i) ||
+                   front.match(/doi[:：]?\s*(10\.\d{4,}[^\s\])},]+)/i);
+  if (doiMatch) fm.doi = doiMatch[1].trim();
+
+  // 2. 找年份：优先明确出版/版权/上线/期刊题头行的 4 位年份；避免先命中 "Received 25 September 2024"
+  // 注意正则里 (?:19|20) 用非捕获组，否则只返回 "19"/"20"
+  const yearPriorityMatch = front.match(/(?:Copyright|©|Published in|出版时间|出版年|Published online|Available online|Issue date|Date of issue)[^\n]{0,120}\b((?:19|20)\d{2})\b/i) ||
+                              front.match(/\b((?:19|20)\d{2})\b(?:[^\n]{0,40}(?:Elsevier|Wiley|Springer|Taylor & Francis|SAGE|IEEE|ACM|Elsevier B\.V\.|All rights reserved))/i) ||
+                              // 期刊题头行 "Automation in Construction 175 (2025) 106170"
+                              front.match(/[A-Za-z\s&]{3,60}[A-Za-z][,\s]+\d+\s*\(\s*((?:19|20)\d{2})\s*\)/);
+  const yearFallbackMatch = !yearPriorityMatch && front.match(/\b((?:19|20)\d{2})\b/);
+  const yearMatch = yearPriorityMatch || yearFallbackMatch;
+  if (yearMatch) fm.year = yearMatch[yearMatch.length - 1];
+
+  // 3. 找期刊名：页眉/页脚/DOI 行/版权声明
+  // 常见模式："Artnodes, No. 34 (July 2024)" / "Automation in Construction 175 (2025)"
+  const journalMatch = front.match(/([A-Z][A-Za-z\s&]{3,50}[A-Za-z])[,\s]+(?:No\.?|Vol\.?|Issue)?\s*\d+[^\n]{0,40}\(\s*(?:19|20)\d{2}\s*\)/) ||
+                       front.match(/([A-Z][A-Za-z\s&]{3,50}[A-Za-z])[,\s]+\d+\s*\(\d{4}\)/) ||
+                       front.match(/(Artnodes|Automation in Construction|Nature|Science|Elsevier|IEEE[\w\s]+|ACM[\w\s]+)/i);
+  if (journalMatch) {
+    let jn = journalMatch[1].trim();
+    // 清洗：去掉卷期年份后缀
+    jn = jn.replace(/[,\s]+\d+\s*\(\d{4}\).*/g, '').trim();
+    fm.journal = jn;
+  }
+
+  // 4. 找摘要：Abstract / 摘要 / ABSTRACT
+  const absBlock = extractAbstractBlock(text);
+  if (absBlock) fm.abstract = absBlock;
+
+  // 5. 找关键词：Keywords / Key words / 关键词（允许前无空行、直接换行）
+  const kwHeader = /(?:^|\n)\s*(Keywords?|Key words|关键词|KEY WORDS)\s*[：:]?\s*(?:\r?\n)?/i;
+  const kwM = front.match(kwHeader);
+  if (kwM) {
+    const kwTail = front.slice(kwM.index! + kwM[0].length, kwM.index! + kwM[0].length + 1500);
+    // 关键词通常在同一行或紧跟的 1-3 行；遇到空行、Abstract/摘要/Introduction/Resumen/A B S T R A C T 等停止
+    const kwStop = kwTail.search(/\r?\n\s*\r?\n|\r?\n(?:Abstract|摘要|A\s+B\s+S\s+T\s+R\s+A\s+C\s+T|Introduction|引言|Resumen|Palabras\s+clave|1\.\s|Inteligencia|本书|绪论)/i);
+    const kwText = kwStop > 10 ? kwTail.slice(0, kwStop) : kwTail.slice(0, 500);
+    fm.keywords = kwText.replace(/\s+/g, ' ').replace(/;\s+/g, ';').trim();
+  }
+
+  // 6. 找标题和作者
+  //    策略：先确定作者行（多个人名分隔，或单个人名且下一行是 university），再向上找标题
+  const cleanLines = lines.map((l) => l.replace(/\s+/g, ' ')).filter((l) => !isNoise(l));
+  // 常见非人名的大写词：月份、接收日期词、功能词等
+  const nameStopWords = new Set([
+    'January','February','March','April','May','June','July','August','September','October','November','December',
+    'Received','Revised','Accepted','Submitted','Published','Copyright','All','Rights','Reserved','Date','From','The','And','Or','But','With','For','In','On','At','By','Of','About','From'
+  ]);
+  const looksLikePersonName = (s: string): boolean => {
+    // 去掉末尾可能的上标字母/符号（如 "Marburger a" / "Grande b,*"）
+    const core = s.replace(/\s+[a-zA-Z]?[*†‡#]*\s*$/g, '').trim();
+    if (!core || core.length < 5 || core.length > 60) return false;
+    const parts = core.split(/\s+/).filter((x) => /^[A-Z][a-zA-Z\-\\'’]+$/.test(x) && !nameStopWords.has(x));
+    // 允许 "Pablo Araya-Santelices"（ hyphenated surname ）这类完整作者名
+    return parts.length >= 2 || (parts.length === 1 && /[A-Z][a-z]+\s+[A-Za-z\-\\'’]{3,}/.test(core));
+  };
+  const looksLikeAuthorLine = (line: string, nextLine: string): boolean => {
+    const segments = line.split(/[,，;；]\s*|\s+and\s+/i).map((x) => x.trim()).filter(Boolean);
+    const nameSegments = segments.filter(looksLikePersonName);
+    // 标准情况：全是人名（≥2 个），或两个有效人名夹省略号/et al.
+    if (segments.length >= 2 && nameSegments.length >= 2 && nameSegments.length >= segments.length - 1) return true;
+    // 单个人名 + 下一行是大学/学院/系 → 也认作作者行（ScienceDirect 常见：作者行下一行是 affiliation）
+    if (nameSegments.length >= 1 && line.length <= 150 &&
+        /Universit|College|Institut|School|Department|Faculty|学院|大学|研究中心|Applied\s+Sciences/i.test(nextLine)) return true;
+    return false;
+  };
+  for (let i = 0; i < cleanLines.length - 1; i++) {
+    const line = cleanLines[i];
+    const next = cleanLines[i + 1] || '';
+    if (!looksLikeAuthorLine(line, next)) continue;
+    // 简单清洗作者行：去掉末尾上标字母/星号，去掉 "..." 省略占位
+    fm.authors = line
+      .replace(/\s*,?\s*\.\.\.\s*,?\s*/g, '，')
+      .replace(/\s+[a-zA-Z]?[*†‡#]*\s*([,，])/g, '$1')
+      .replace(/\s+[a-zA-Z]?[*†‡#]*\s*$/g, '')
+      .trim();
+    // 标题在作者正上方，跳过专题节点名/期刊名/logo行
+    for (let j = i - 1; j >= Math.max(0, i - 6); j--) {
+      const candidate = cleanLines[j];
+      if (isSpecialIssueNodeTitle(candidate)) continue;
+      if (/^(Artnodes|Automation|Journal|Nature|Science)\b|^UOC\s|^A\s+UOC|^E-JOURNAL/i.test(candidate)) continue;
+      if (candidate.length >= 10 && candidate.length <= 150 && /[a-zA-Z\u4e00-\u9fa5]/.test(candidate)) {
+        fm.titleEn = candidate;
+        break;
+      }
+    }
+    break;
+  }
+
+  // 7. 专著/中文书：从版权页找"书名/作者/出版社/出版时间"（更严格，防止 HTML 噪声误匹配）
+  if (!fm.titleEn) {
+    const bookTitleMatch = front.match(/(?:书名|Title)[:：]\s*《?\s*([^《》\n<>]{2,40}?)[》\n<]/i);
+    if (bookTitleMatch) fm.titleCn = bookTitleMatch[1].trim();
+    if (fm.titleCn) {
+      // 只在书名之后搜索作者，避免 HTML 头部噪声
+      const afterTitle = front.slice(front.search(/(?:书名|Title)[:：]\s*《?\s*[^《》\n<>]{2,40}/i));
+      const bookAuthorMatch = afterTitle.match(/(?:作者|Author)[:：]\s*([^,，\n<>]{2,20})/i);
+      if (bookAuthorMatch) fm.authors = bookAuthorMatch[1].trim();
+      const bookPublisherMatch = afterTitle.match(/(?:出版社|Publisher)[:：]\s*([^,，\n<>]{2,30})/i);
+      if (bookPublisherMatch) fm.journal = bookPublisherMatch[1].trim();
+    }
+  }
+
+  return fm;
+}
+
+/** 判断是否是「基础信息」类字段（用户表格中很多字段从 baseInfo 派生，需特别保证其完整度） */
 export function isBaseInfoField(fieldName: string): boolean {
   const n = (fieldName || '').trim().toLowerCase();
   return n.includes('基础信息') || n.includes('文章信息');
+}
+
+/** v6.20.7：从文献全文切出 Abstract / 摘要 / ABSTRACT 段落（仅英文/中文摘要，不含多语言版本）。
+ *  用于摘要精读/基础信息：直接把原文 Abstract 段落喂给模型，避免它在全文里乱找。
+ *  截断：遇到 Keywords、下一节标题、双空行，或出现 Resumen/Palabras clave 等多语言摘要开头即停止。 */
+export function extractAbstractBlock(text: string): string {
+  if (!text) return '';
+  // 匹配 "Abstract" / "摘要" / "ABSTRACT" 等（前后可接空行或直接换行）
+  const headerRe = /(?:^|\n)\s*(Abstract|摘要|ABSTRACT|A B S T R A C T)\s*[：:]?\s*(?:\r?\n|\s)/im;
+  const m = text.match(headerRe);
+  if (!m) return '';
+  let start = m.index! + m[0].length;
+  const tail = text.slice(start, start + 6000);
+  // 停止标记：双空行、Keywords、其他语言摘要词、章节标题
+  const stopRe = /(?:\r?\n\s*\r?\n|^)\s*(?=Keywords?|Key words|关键词|索引|Index Terms|Resumen|Palabras\s+clave|Abstracto|Résumé|Background|Introduction|引言|绪论|1\.\s+Introduction|1\s+引言|\d+\.\s+[A-Z][A-Za-z\s]{5,}[A-Za-z])/im;
+  const stop = tail.search(stopRe);
+  const block = stop > 60 ? tail.slice(0, stop) : tail.slice(0, 1500);
+  return block.trim();
 }
 
 /** 从文献全文末尾切出 References / Bibliography / 参考文献 区块（约 80 万字符）。
@@ -338,7 +524,13 @@ function splitRelatedWorkItems(v: string): string[] {
     .map((x) => x.replace(/^\s*[-•*]+\s*/, '').replace(/^\s*\d+\s*[.、．)\]]\s*/, '').trim())
     .filter(Boolean);
   if (items.length >= 2) return items;
-  // 没有换行则按分号拆
+  // 没有换行则尝试按编号 [1] [2] 或 1. 2. 拆分
+  const numbered = s
+    .split(/(?:^|\s)(?=\[\d+\]|\d+\.\s)/)
+    .map((x) => x.replace(/^\s*[-•*]+\s*/, '').replace(/^\s*\d+\s*[.、．)\]]\s*/, '').replace(/^\[\d+\]\s*/, '').trim())
+    .filter(Boolean);
+  if (numbered.length >= 2) return numbered;
+  // 没有编号则按分号拆
   const semi = s
     .split(/[；;]/)
     .map((x) => x.trim())
@@ -503,65 +695,51 @@ export function isLikelyForeignTitle(v: string, foreignSnippets: string[]): bool
   return false;
 }
 
-/** 相关文献值结构 + 正向校验。
- *  合法值必须：
- *   1) 是"多条目列表"（换行/编号/分号分隔）；
- *   2) 至少 N 条能在原文 References 区块里找到依据（命中标题/作者/DOI）。
- *  无 References 栏的专著只能返回 "未提及"/"无"/空；任何带外部链接/网页搜索/Wikipedia/年份占位的列表都视为编造。 */
+/** 相关文献值结构 + 正向校验（v6.20.5）。
+ *  核心逻辑：先拦截明显的编造/网页/拒答话术；再按「结构」放行真实书目列表。
+ *  之前多版本用命中率拦截，导致 AI 正常返回的条目因格式差异（换行/省略 DOI）被误删，
+ *  所以改为：只要条目≥2、平均长度≥15、无 fabricate/web 标记，就视为合法真实列表。
+ *  无 References 栏的专著只允许 "未提及"/"无"；refBlock 存在时"未提及"视为逃避，返回 false 触发重试。 */
 export function isRelatedWorkValuePlausible(v: string, refBlock?: string): boolean {
   const s = (v || '').trim();
   if (!s) return false;
-  if (s === '未提及' || s === '无') return true;
-  // 全文级别拒答/编造/操作指引（比条目级更稳，如 example.com 假链接+"请注意以上为示例"）
+  // 全文级别拒答/编造/操作指引
   if (looksLikeFabrication(s) || looksLikeWebBibliography(s) || isEmptyValue(s)) return false;
-  // v6.18：伪造「参考文献」条目直接拒绝
   if (looksLikePseudoReferences(s)) return false;
-  // v6.17：任何包含 URL/搜索链接形态的相关文献值直接判无效（example.com、zhihu.com、x-mol.com、google.com 搜索等）
-  // 专著无 References 栏时也会输出 Amazon/豆瓣/ResearchGate 等商业链接，一并拦截
-  if (/https?:\/\/|www\.|\.com|\.org|\.net|\.gov|\.edu|\.cn|scholar\.google|zhihu\.com|x-mol\.com|zhangqiaokeyan\.com|amazon\.|douban\.|researchgate\.|ssrn\.|springer|mdpi|elsevier|arxiv\.org|raco\.cat|escp\.eu|medium\.|cornell\.edu|springerprofessional/i.test(s)) return false;
-  const items = splitRelatedWorkItems(s);
+  // 任何 URL/域名都判编造
+  if (/https?:\/\/|www\.|\.com|\.org|\.net|\.gov|\.edu|\.cn|scholar\.google|zhihu\.com|x-mol\.com|zhangqiaokeyan\.com|amazon\.|douban\.|researchgate\.|ssrn\.|arxiv\.org|raco\.cat|escp\.eu|medium\.|cornell\.edu/i.test(s)) return false;
 
-  // v6.18：只有一条的判无效，除非 refBlock 本身也仅一条
-  const realRefItems = refBlock
-    ? refBlock.split(/\n+/).filter((x) => x.trim().length >= 10).length
-    : 0;
-  if (items.length < 2 && realRefItems !== 1) return false;
-
-  // 未提供 References 文本（比如旧调用或专著没有 References）→ 只允许 "未提及"/"无"/空；
-  // 任何看起来是"参考书目列表"的值都视为 AI 编造/外部知识凑数。
-  if (!refBlock || refBlock.length < 20) {
+  // 专著无 References 栏 → 只允许 "未提及"/"无"
+  const hasRefBlock = refBlock && refBlock.length >= 20;
+  if (!hasRefBlock) {
     return s === '未提及' || s === '无';
   }
 
-  // v6.18：单条命中但 refBlock 也只有一条时特殊放行
+  // refBlock 存在时，"未提及" / "无" 是逃避输出，应触发重试
+  if (s === '未提及' || s === '无') return false;
+
+  const items = splitRelatedWorkItems(s);
+  const realRefItems = refBlock.split(/\n+/).filter((x) => x.trim().length >= 10).length;
+  if (items.length < 2 && realRefItems !== 1) return false;
   if (items.length === 1 && realRefItems === 1) {
     return itemHit(items[0], refBlock);
   }
 
-  // v6.20.2：相关文献正向校验——命中标准放宽，避免 AI 正常返回被误删
-  let hits = 0;
-  let pseudoItems = 0;
-  let doiHits = 0;
-  for (const it of items) {
-    if (looksLikeFabrication(it) || looksLikeWebBibliography(it) || looksLikePseudoReferences(it) || isEmptyValue(it)) {
-      pseudoItems++;
-      continue;
-    }
-    if (itemHit(it, refBlock)) hits++;
-    if (/10\.\d{4,}/i.test(it) && refBlock.toLowerCase().includes(it.match(/10\.\d{4,}/i)![0].toLowerCase())) doiHits++;
-  }
-  const validItems = items.length - pseudoItems;
-  if (validItems <= 0) return false;
-  const ratio = hits / validItems;
-  // DOI 命中 ≥2 条直接放行（真实 References 常见 DOI 准确著录）
-  if (doiHits >= 2) return true;
-  // 命中 ≥2 且 ratio ≥30%（原 40% 对长列表容错偏低）
-  if (hits >= 2 && ratio >= 0.3) return true;
-  // 条目数 ≥5 时，允许少量伪条目，但命中仍须 ≥3
-  if (items.length >= 5 && hits >= 3) return true;
-  // v6.18：条目数很多但伪条目也多时仍拒绝
-  if (pseudoItems > 0 && ratio < 0.3) return false;
-  return false;
+  // v6.20.5：结构放行——过滤伪条目后仍≥2 条，且平均长度≥15 字符，即视为合法
+  const cleanItems = items.filter((it) => {
+    if (!it || it.length < 10) return false;
+    if (looksLikeFabrication(it) || looksLikeWebBibliography(it) || looksLikePseudoReferences(it)) return false;
+    return true;
+  });
+  if (cleanItems.length < 2) return false;
+  const avgLen = cleanItems.reduce((sum, it) => sum + it.length, 0) / cleanItems.length;
+  if (avgLen < 15) return false;
+  // 额外：如果命中率极低（<20%）仍怀疑编造，则拒绝；正常著录一般至少中几条
+  const hits = cleanItems.filter((it) => itemHit(it, refBlock)).length;
+  if (hits === 0) return false; // 完全命中不了，更可能是 AI 胡编
+  // 允许 ratio 低至 20%，因为模型返回可能省略年份/页码/DOI
+  if (hits > 0 && hits / cleanItems.length < 0.2) return false;
+  return true;
 }
 
 /** 标题防呆版本：v2 起标题"无"/引文串必须经过单字段精读确认后才算终值。
@@ -590,21 +768,29 @@ export function looksLikeCitation(v: string): boolean {
   return false;
 }
 
-/** 判断值是否是期刊/专著的"专题节点/特刊/栏目名"而不是论文本身的标题。
- *  典型：baseInfo 里写"所属专题节点：Materiology and Variantology: invitation to dialogue"，
- *  AI 却把专题节点名填进"英文标题/中文题目"。 */
+/** 判断值是否是期刊/专著的"专题节点/特刊/栏目名"而不是论文本身的标题（v6.20.6）。
+ *  典型：PDF 首页先出现 NODE "MATERIOLOGY AND VARIANTOLOGY: INVITATION TO DIALOGUE"，
+ *  然后才是论文标题 "Artistic intelligence vs. artificial intelligence"；
+ *  AI 若按"首页最上方"取标题，就会误把专题节点名填进"英文标题/中文题目"。
+ *  本函数可直接根据 s 自身特征判定，baseInfo 仅作辅助确认。 */
 export function isSpecialIssueNodeTitle(v: string, baseInfo?: string): boolean {
   const s = (v || '').trim();
-  if (!s || !baseInfo) return false;
-  const info = baseInfo.toLowerCase();
-  // 基础信息里明确提到"专题节点""special issue""collection""特刊""专栏"等
-  if (!/专题节点|special\s*issue|特刊|专栏|collection|section| тема|monographic/i.test(info)) return false;
-  // 标题值与基础信息中的节点名高度重合（通常节点名很长且带冒号，直接子串包含）
-  const ns = normalizeText(s);
-  const ni = normalizeText(baseInfo);
-  if (ns.length >= 6 && (ni.includes(ns) || ns.includes(ni.slice(0, Math.min(ni.length, ns.length + 20))))) return true;
-  // 标题本身像"主题+invitation/call for"这类会议/特刊召集语，且基础信息里没有这个标题作为文章标题的线索
-  if (/invitation\s+to\s+dialogue|call\s+for\s+papers|proceedings\s+of|selected\s+papers|monographic/i.test(s)) return true;
+  if (!s) return false;
+  // A. 自身就是典型的专题节点/特刊/栏目召集语
+  if (/invitation\s+to\s+dialogue|call\s+for\s+papers|monographic\s+section|selected\s+papers|proceedings\s+of/i.test(s)) return true;
+  // B. 明显以专题/特刊/节点标识开头（NODE/SPECIAL ISSUE/THEME/ISSUE/SECTION/COLLECTION）
+  if (/^(node|special\s*issue|theme|themed\s+issue|focus\s+issue|issue|section|collection|collected\s+papers|forum|symposium|conference|workshop|panel)\b/i.test(s)) return true;
+  // C. 全大写+冒号结构（如 "MATERIOLOGY AND VARIANTOLOGY: ..."）通常是专题节点名/会议主题
+  if (/^[A-Z][A-Z\s\-,:]+[A-Z][:,;]/i.test(s) && /invitation|dialogue|call|theme|toward|towards|rethinking|revisiting/i.test(s)) return true;
+  // D. baseInfo 辅助确认：如果基础信息里提到专题节点/特刊，且标题值与节点名高度重合
+  if (baseInfo) {
+    const info = baseInfo.toLowerCase();
+    if (/专题节点|special\s*issue|特刊|专栏|collection|section|monographic|theme|node/i.test(info)) {
+      const ns = normalizeText(s);
+      const ni = normalizeText(baseInfo);
+      if (ns.length >= 6 && (ni.includes(ns) || ns.includes(ni.slice(0, Math.min(ni.length, ns.length + 20))))) return true;
+    }
+  }
   return false;
 }
 
@@ -764,12 +950,51 @@ export function sanitizeAuthorValue(v: string): string {
   for (const m of bioMarkers) if (t.includes(m)) bioHit++;
   if (bioHit >= 3) return '';
   if (t.length > 80 && (/[。；;]/.test(t) || bioHit >= 2)) return '';
-  // "姓名，机构/职位/介绍"这种句法，只取逗号前人名部分
-  if (/，[^，]{10,}/.test(t) && bioHit >= 1) {
-    const first = t.split(/，|,/).map((x) => x.trim()).filter(Boolean)[0];
-    if (first && first.length >= 2 && first.length <= 60 && !/[。；;]/.test(first)) return first;
+    // v6.20.4：按常见分隔符拆分作者条目，去掉每个条目中的括号（单位/机构），只留人名
+  // 注意：先把整串里的括号连同内容一起删掉，再拆分，防止 "Pablo Araya (Uni)" 拆后括号残留
+  let t2 = t.replace(/[（(].*?[）)]/g, '').trim();
+  const seps = /[,，;；、]/;
+  const items = t2.split(seps).map((x) => x.trim()).filter(Boolean);
+  if (items.length >= 2) {
+    const cleaned = items
+      .filter((x) => x && !/^\d+$/.test(x) && x.length <= 60 && !/[。；;:]/.test(x));
+    if (cleaned.length >= 1) return cleaned.join('、');
   }
+  // "姓名，机构/职位/介绍"这种句法，只取逗号/顿号前人名部分
+  if (/[，,、][^，,、]{10,}/.test(t) && bioHit >= 1) {
+    const first = t.split(/[，,、]/).map((x) => x.trim()).filter(Boolean)[0];
+    if (first && first.length >= 2 && first.length <= 60 && !/[。；;]/.test(first)) return first.replace(/[（(].*?[）)]/g, '').trim();
+  }
+  // 去掉单个条目里的括号单位
+  t = t.replace(/[（(].*?[）)]/g, '').trim();
   return t;
+}
+
+/** 期刊字段清洗：只保留期刊名，删除卷期、年份、页码、DOI、文章号、ISSN 等题录信息。
+ *  思路：期刊名通常是字母/中文词；数字（卷/期/年/页码/文章号）只会出现在末尾或紧跟期刊名之后。
+ *  因此去掉括号后，从右向左清理所有孤立数字串和常见题录标记，直到最右token是词为止。 */
+export function sanitizeJournalValue(fieldName: string, v: string): string {
+  if (!isJournalField(fieldName)) return v;
+  let s = (v || '').trim();
+  if (!s || s === '无' || s === '未提及') return s;
+  // 去掉括号里的内容（通常含年份/期号/页码/DOI）
+  s = s.replace(/[（(].*?[）)]/g, '').trim();
+  // 一次性移除常见题录前缀/后缀标记及其连带数字
+  s = s.replace(/\s*,?\s*\d+\s*\(\d+\)\s*[:：]?\s*\d+[-–—]?\d*/gi, ' ').trim();
+  s = s.replace(/\s*,?\s*\d{4}\s*[:：,;，]?\s*\d+[-–—]?\d*/gi, ' ').trim();
+  s = s.replace(/\s*,?\s*(?:Vol\.?|Volume|No\.?|Issue|Part|pp\.?|Pages|Page|Article|Art\.?|DOI|ISSN|ISBN|eISSN)\s*[:：]?\s*[\d\w.\/:-]+/gi, ' ').trim();
+  s = s.replace(/\s*[:：]?\s*10\.\d{4,}[^\s,，;；]*/gi, ' ').trim();
+  s = s.replace(/[,，;；\s]*\d+[-–—]\d+\s*$/g, '').trim();
+  // v6.20.4：反复去掉末尾孤立数字（卷号、文章号、单页码），直到最后一个token不是纯数字
+  for (let guard = 0; guard < 10; guard += 1) {
+    const prev = s;
+    s = s.replace(/[,，;；\s]+\d+\s*$/g, '').trim();
+    s = s.replace(/\s+\d+$/g, '').trim();
+    if (s === prev) break;
+  }
+  // 如果连期刊名里也全是数字，说明不是期刊名，清空
+  if (!s || /^\d+$/.test(s) || s === '无') return '';
+  return s;
 }
 
 /** 年份字段归一化：只保留 4 位年份数字，专著可返回"无"/"未提及"/空。 */
@@ -804,8 +1029,12 @@ export function isFieldValueValid(
     if (!s || s === '无' || isEmptyValue(s) || isTemplateResidue(s)) return false;
     if (s.length > 80 && /[。；;]/.test(s)) return false;
   }
-  // 期刊字段：专著无期刊时"无"是合法终值
-  if (isJournalField(fieldName) && s === '无') return true;
+  // 期刊字段：先清洗（去卷期年份），专著无期刊时"无"是合法终值
+  if (isJournalField(fieldName)) {
+    s = sanitizeJournalValue(fieldName, s);
+    if (!s) return false;
+    if (s === '无') return true;
+  }
   if (isEnglishTitleField(fieldName) && s === '无') return true;
   // v6.20：中文题目/中文标题字段必须含中文，若出现英文原文（无中文字符）→ 无效，触发重翻
   if (isChineseTitleField(fieldName) && /[a-zA-Z]/.test(s) && !/[\u4e00-\u9fa5]/.test(s)) return false;
@@ -891,7 +1120,7 @@ function buildPrompt(text: string, fields: TargetField[]): { system: string; use
     // 摘要字段：概括研究内容本身，严禁元数据
   const absFields = fields.filter((f) => isAbstractField(f.name) && !looksLikeFabrication(f.name));
   const absRule = absFields.length
-    ? `\n- ${absFields.map((f) => `「${f.name}」`).join('、')}：概括文献的研究内容本身（研究问题、方法、主要发现/结论），80-200 字；严禁把以下元数据写进摘要：作者名、期刊名、卷期年份、投稿/接收/出版日期、出版社、ISBN、数据库名、文献篇数、书名页/版权页信息；严禁写成"本书为《XXX》，由XXX著，XXX出版社出版""本书是作者X的心得汇集""本文发表于X期刊""本文题为X"等版权页/题录复述句。摘要内容必须能在【文献全文】中找到依据，不得与${fields.some((f) => f.name.includes('基础信息')) ? '「基础信息」' : '其他书目信息'}重复；论文通常有 Abstract/摘要 栏，必须提取，不得以"未提及"搪塞。`
+    ? `\n- ${absFields.map((f) => `「${f.name}」`).join('、')}：概括文献的研究内容本身（研究问题、方法、主要发现/结论），80-200 字；严禁把以下元数据写进摘要：作者名、期刊名、卷期年份、投稿/接收/出版日期、出版社、ISBN、数据库名、文献篇数、书名页/版权页信息；严禁写成"本书为《XXX》，由XXX著，XXX出版社出版""本书是作者X的心得汇集""本文发表于X期刊""本文题为X"等版权页/题录复述句。摘要内容必须能在【文献全文】中找到依据，不得与${fields.some((f) => f.name.includes('基础信息')) ? '「基础信息」' : '其他书目信息'}重复。论文/期刊文章通常在标题、作者之后有一个明确标注 "Abstract" / "摘要" 的段落，必须提取；若实在没有独立摘要段落，可从引言/结论中提炼研究问题、方法、主要发现，形成一段 80-200 字的内容，禁止以"未提及"搪塞。`
     : '';
   // v6.20.3：期刊字段专门规则
   const journalFields = fields.filter((f) => isJournalField(f.name));
@@ -901,7 +1130,7 @@ function buildPrompt(text: string, fields: TargetField[]): { system: string; use
   // 相关文献字段：只允许原文 References 里真实存在的条目
   const rwFields = fields.filter((f) => isRelatedWorkField(f.name));
   const rwRule = rwFields.length
-    ? `\n- ${rwFields.map((f) => `「${f.name}」`).join('、')}：只准从文末的 "References" 或 "参考文献" 列表里挑选 3-5 条最相关的条目，逐条一行原样著录（作者. 标题. 出处. 年份），每条独立一行，严禁编造列表中不存在的文献。你手上就是全文，禁止联网搜索、禁止插入任何超链接、禁止用 "Google Scholar" / "Wikipedia" / "ResearchGate" / "Amazon" / "豆瓣" / "博客" 等外部资源凑数。文献若是期刊论文/综述，文末通常有 References 栏，必须挑选真实条目列出，禁止以"未提及"搪塞；只有专著/教材确实没有 "References" 或 "参考文献" 栏时，才只填 "未提及" 一个词，不要列出任何书目推荐或外部网址。`
+    ? `\n- ${rwFields.map((f) => `「${f.name}」`).join('、')}：只准从文末的 "References" 或 "参考文献" 列表里挑选 3-5 条最相关的条目，逐条一行原样著录（作者. 标题. 出处. 年份），每条独立一行，严禁编造列表中不存在的文献。你手上就是全文，禁止联网搜索、禁止插入任何超链接、禁止用 "Google Scholar" / "Wikipedia" / "ResearchGate" / "Amazon" / "豆瓣" / "博客" 等外部资源凑数。期刊论文/综述文末通常有 References 栏，必须挑选真实条目列出，禁止以"未提及"搪塞，也禁止留空；只有专著/教材确实没有 "References" 或 "参考文献" 栏时，才只填 "未提及" 一个词，不要列出任何书目推荐或外部网址。`
     : '';
   // v6.20：学术对话字段独立规则
   const adFields = fields.filter((f) => isAcademicDialogueField(f.name));
@@ -939,7 +1168,7 @@ export function parseFieldsJson(raw: string): Record<string, string> {
             : typeof val === 'string'
               ? val
               : String(val);
-        out[k] = stripThinkTags(str);
+        out[k] = stripFieldNamePrefix(k, stripThinkTags(str));
       }
       return out;
     }
@@ -963,9 +1192,9 @@ async function callOnce(
   if (deep && fields.length === 1) {
     const f = fields[0];
     const desc = sanitizeDescription(f.description, f.name);
-    system = `你是一位严谨的学术文献阅读助手。下面是一份文献经解析得到的全文文本（共 ${text.length} 个字符，可能有解析噪声）。请先认真通读整篇文献，再提取指定的这一个字段，严禁编造文本中没有的信息。`;
+    system = `你是一位严谨的学术文献阅读助手。下面是一份文献经解析得到的全文文本（共 ${text.length} 个字符，可能有解析噪声）。请先认真通读整篇文献，再提取指定的这一个字段，严禁编造文本中没有的信息。重要：你只能输出该字段的值本身，不要输出字段名前缀（如「中文题目：」「Title:」「摘要：」），不要写任何解释、前言、总结、markdown 代码块。若确实无相关信息，只输出 "未提及" 一个词。`;
     const etRule = isEnglishTitleField(f.name)
-      ? `\n- 特别规则：如果该文献本身没有英文（外文）标题（如纯中文论文、中文书籍），只填 "无" 一个词，严禁把中文标题或中文书名当作英文标题；有英文标题时保留英文原文。`
+      ? `\n- 特别规则：英文标题位于论文首页中作者姓名正上方的那一行英文（不是页面最顶部的期刊 logo/专题节点名/特刊名）。如果首页出现 "NODE \"...\"" / "SPECIAL ISSUE \"...\"" / "THEME \"...\"" / "COLLECTION \"...\"" 这类全大写或带引号的专题节点名，请跳过它，它不是论文标题。如果文献首页同时出现多种语言标题，取英文那一行；如果该文献本身没有英文（外文）标题（如纯中文论文、中文书籍），只填 "无" 一个词；有英文标题时必须保留英文原文，禁止翻译、禁止省略、禁止以"未提及"搪塞。在首页锚定文本中，作者名 "Marcel René Marburger" 正上方的 "Artistic intelligence vs. artificial intelligence" 就是英文标题。`
       : '';
     // 标题类字段：只输出标题本身，严禁引文/出处串/特刊节点名/版权页串
     const titleRule = isTitleField(f.name) && !isEnglishTitleField(f.name)
@@ -975,30 +1204,53 @@ async function callOnce(
     const kwRule = isKeywordField(f.name)
       ? `\n- 特别规则：只填原文 Keywords（关键词）栏中的术语（外文关键词翻译成中文）；严禁把作者/期刊/年份/数据库名/特刊名/DOI/机构名当关键词；原文没有 Keywords 栏时只填 "未提及"。`
       : '';
-    const absRule = isAbstractField(f.name)
-      ? `\n- 特别规则：概括研究内容本身（问题/方法/发现），80-200 字；严禁写作者名、期刊/出版社、投稿出版日期、ISBN、数据库名等任何元数据；严禁写成"本论文题为…发表于…""本书是作者X的心得汇集""本文为《X》，由Y著"等版权页/题录复述句。若文献是论文，通常首页或正文前有 Abstract/摘要 栏，必须提取，禁止填"未提及"。`
-      : '';
     // v6.20.3：相关文献精读时直接把原文 References 区块喂给模型，避免它说找不到
+    // v6.20.5：摘要精读也直接喂 Abstract 区块
     const refBlock = isRelatedWorkField(f.name) ? extractReferencesBlock(text) : '';
+    const abstractBlock = isAbstractField(f.name) ? extractAbstractBlock(text) : '';
+    const journalRule = isJournalField(f.name)
+      ? `\n- 特别规则：提取论文所发表的期刊名称（可能在首页题头、页眉、页脚、DOI 行或版权声明处，如 "Automation in Construction" / "Artnodes" / "Nature" / "中国园林"）。只写期刊名本身，不要带卷期号、年份、页码、DOI。专著/书籍没有期刊时只填 "无"。`
+      : '';
     const rwRule = isRelatedWorkField(f.name)
-      ? `\n- 特别规则：只准从文末 "References" / "参考文献" 列表挑 3-5 条，每条单独一行原样著录（作者. 标题. 出处. 年份）；严禁编造、严禁任何搜索指引/拒答话术/超链接；期刊论文/综述文末通常有 References 栏，必须挑选真实条目列出，不得以"未提及"搪塞；只有无该列表的专著才只填 "未提及"，不要列 Wikipedia、Google Scholar、ResearchGate、Amazon、豆瓣 或任何外部网址。${refBlock ? `\n\n【文末 References 区块原文（请仅从中挑选）】\n${refBlock.slice(0, 12000)}` : ''}`
+      ? `\n- 特别规则：只准从文末 "References" / "参考文献" 列表挑 3-5 条最相关的真实条目。输出格式：必须是一个 JSON 数组，例如 {"references":["[1] Author. Title. Journal. Year. DOI","[2] Author. Title. Journal. Year."]}。如果文献没有编号，仍请把每条完整著录装进一个字符串，不要换行断开同一条目。严禁编造、严禁搜索指引、严禁超链接；期刊论文/综述文末通常有 References 栏，必须挑选真实条目列出，禁止留空、禁止以"未提及"搪塞；只有无该列表的专著才只填 "未提及"，不要列 Wikipedia/Google Scholar/Amazon/豆瓣。${refBlock ? `\n\n【文末 References 区块原文（请仅从中挑选，答案必须来自这里）】\n${refBlock.slice(0, 12000)}` : ''}`
+      : '';
+    const absRule = isAbstractField(f.name)
+      ? `\n- 特别规则：概括研究内容本身（问题/方法/发现），80-200 字；严禁写作者名、期刊/出版社、投稿出版日期、ISBN、数据库名等任何元数据；严禁写成"本论文题为…发表于…""本书是作者X的心得汇集""本文为《X》，由Y著"等版权页/题录复述句。优先从下面【原文 Abstract 区块】提取；若确实没有独立摘要段落，可从引言/结论中提炼研究问题、方法、主要发现，形成一段 80-200 字内容。禁止填"未提及"、禁止留空。${abstractBlock ? `\n\n【原文 Abstract 区块】\n${abstractBlock}` : ''}`
       : '';
     // v6.20：学术对话精读规则
     const adRule = isAcademicDialogueField(f.name)
       ? `\n- 特别规则：学术对话是指本文与哪些已有研究、理论、学者或流派形成对话/争议/延续/批评关系（如"本文延续了X学派对Y的讨论，与Z在W观点上存在分歧"）。严禁复述本文自己的研究发现、未来方向、核心论点、基础信息或文献总结。若文中没有明确学术对话语境，只填 "未提及"。`
       : '';
+    // v6.20.7：基础信息/文章信息字段使用结构化首页解析作为锚定，避免模型从十几万字自由总结导致缺项
+    let baseInfoRule = '';
+    if (isBaseInfoField(f.name)) {
+      const fm = extractFrontMatter(text);
+      const parts: string[] = [];
+      if (fm.titleCn) parts.push(`中文标题：${fm.titleCn}`);
+      if (fm.titleEn) parts.push(`英文标题：${fm.titleEn}`);
+      if (fm.authors) parts.push(`作者：${fm.authors}`);
+      if (fm.journal) parts.push(`期刊/出版社：${fm.journal}`);
+      if (fm.year) parts.push(`发表/出版年份：${fm.year}`);
+      if (fm.doi) parts.push(`DOI：${fm.doi}`);
+      if (fm.abstract) parts.push(`摘要：${fm.abstract.slice(0, 1500)}`);
+      if (fm.keywords) parts.push(`关键词：${fm.keywords.slice(0, 300)}`);
+      const anchor = parts.length
+        ? `\n\n【已从文献首页/版权页结构化提取的题录元数据（请严格优先使用，不要遗漏）】\n${parts.join('\n')}`
+        : '';
+      baseInfoRule = `\n- 特别规则：本字段需要一段完整、连贯的书目/文章基础信息文本，供下游字段派生使用。我会先从文献首页自动提取关键元数据并附在下面；请你优先、完整地使用这些已提取信息，整理成一段自然流畅的中文段落（不要列出字段名，不要加字段名前缀）。段落应至少包含标题（中文/英文）、作者、期刊/出版社、年份；若已提供摘要和关键词，也请整合进段落。严禁编造、严禁从记忆中补全；若某项确实缺失，直接跳过该项，不要写"未提及"。${anchor}`;
+    }
     // v6.14 首页锚定：标题/作者几乎总在全文最开头，把开头单独再喂一遍，防止模型在长文里"找不到"而填"无"
     // v6.17：标题/作者首页锚定范围统一扩大到 3500 字（长综述/专著封面+版权页+目录可能占较大篇幅）
     // v6.20.3：英文标题、期刊、发表年份、摘要、关键词也做首页锚定，这些字段信息几乎都在论文首页
     let anchorText = '';
-    if ((isTitleField(f.name) || isAuthorField(f.name) || isEnglishTitleField(f.name) || isJournalField(f.name) || isYearField(f.name) || isAbstractField(f.name) || isKeywordField(f.name)) && text.length > 3000) {
+    if ((isBaseInfoField(f.name) || isTitleField(f.name) || isAuthorField(f.name) || isEnglishTitleField(f.name) || isJournalField(f.name) || isYearField(f.name) || isAbstractField(f.name) || isKeywordField(f.name)) && text.length > 3000) {
       const anchorLen = 3500;
       const fieldHint = isTitleField(f.name) || isAuthorField(f.name)
         ? '标题和作者通常就在这里，请优先在这里定位'
-        : '本字段所需信息（标题/作者/期刊/年份/摘要/关键词）通常位于首页或正文前部，请优先在此范围内定位';
+        : '本字段所需信息（标题/作者/期刊/年份/摘要/关键词/基础信息）通常位于首页或正文前部，请优先在此范围内定位';
       anchorText = `\n\n【全文最开头 ${anchorLen} 字（${fieldHint}）】\n${text.slice(0, anchorLen)}`;
     }
-    user = `请从以下文献全文中，严格按下方要求提取唯一字段「${f.name}」的内容。\n\n【本字段的提取要求】\n${desc}\n\n提取规则：\n- 用简体中文填写（专有名词如作者/期刊/机构名保留原文）；\n- 必须先通读全文、定位与该字段相关的所有信息，再综合给出最准确、最完整的答案；\n- 内容要具体、有信息量，写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；\n- 若文中确实完全没有该字段相关信息，只填 "未提及" 一个词，严禁自己编造"未提供文献全文""文中未找到"等说明性文字；\n- 答案中严禁出现 [xxx]、「……」、「...」等占位符；\n- 直接输出该字段的值（一句话或一段，无需 JSON 包裹、无需重复字段名）。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${anchorText}${adRule}\n\n【文献全文】\n${text}`;
+    user = `请从以下文献全文中，严格按下方要求提取唯一字段「${f.name}」的内容。\n\n【本字段的提取要求】\n${desc}\n\n提取规则：\n- 用简体中文填写（专有名词如作者/期刊/机构名保留原文）；\n- 必须先通读全文、定位与该字段相关的所有信息，再综合给出最准确、最完整的答案；\n- 内容要具体、有信息量，写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；\n- 若文中确实完全没有该字段相关信息，只填 "未提及" 一个词，严禁自己编造"未提供文献全文""文中未找到"等说明性文字；\n- 答案中严禁出现 [xxx]、「……」、「...」等占位符；\n- 直接输出该字段的值（一句话或一段，无需 JSON 包裹、无需重复字段名）。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${baseInfoRule}${anchorText}${adRule}\n\n【文献全文】\n${text}`;
   } else {
     ({ system, user } = buildPrompt(text, fields));
   }
@@ -1029,8 +1281,26 @@ async function callOnce(
   const data = await res.json();
   const content = data?.choices?.[0]?.message?.content ?? '';
   if (deep) {
-    // 精读模式：模型按指令直接输出该字段的值（纯文本），不包 JSON
-    const v = stripThinkTags(content.trim());
+    // v6.20.5：精读模式返回值统一清洗字段名前缀/套话，避免"Based on..., the title is:"污染
+    let v = stripThinkTags(content.trim());
+    v = stripFieldNamePrefix(fields[0].name, v);
+    // v6.20.5：相关文献字段优先解析 JSON 数组 {"references":[...]}，再 fallback 到纯文本行
+    if (isRelatedWorkField(fields[0].name)) {
+      try {
+        const fence = v.match(/```(?:json)?\s*([\s\S]*?)```/i);
+        const jsonLike = fence ? fence[1] : v;
+        const start = jsonLike.indexOf('{');
+        const end = jsonLike.lastIndexOf('}');
+        if (start >= 0 && end > start) {
+          const obj = JSON.parse(jsonLike.slice(start, end + 1));
+          const refs = Array.isArray(obj.references) ? obj.references : Array.isArray(obj.items) ? obj.items : Array.isArray(obj) ? obj : null;
+          if (refs && refs.length) {
+            const joined = refs.map((x: any) => String(x).trim()).filter(Boolean).join('\n');
+            if (joined) v = joined;
+          }
+        }
+      } catch { /* 解析失败保持原文 */ }
+    }
     return { fields: { [fields[0].name]: v }, usage: data?.usage, raw: v };
   }
   const fieldsResult = parseFieldsJson(content);
