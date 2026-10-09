@@ -185,10 +185,11 @@ export function normalizeText(s: string): string {
 }
 
 /** 判断返回值是不是原始描述的“回声”（AI 没提取，直接把提示词改几个字返回） */
-export function isDescriptionEcho(value: string, description: string): boolean {
-  if (!value || !description) return false;
+export function isDescriptionEcho(value: string, description: string | { content?: any[]; [key: string]: any } | undefined): boolean {
+  const descText = typeof description === 'string' ? description : (Array.isArray(description?.content) ? description!.content.map((seg) => seg?.text ?? seg?.content ?? '').join('') : String(description ?? ''));
+  if (!value || !descText) return false;
   const v = value.trim();
-  const d = description.trim();
+  const d = descText.trim();
   if (!v || !d) return false;
   // 如果返回值里还含着原始描述的核心片段（>6 个字符），直接视为回声
   const nd = normalizeText(d);

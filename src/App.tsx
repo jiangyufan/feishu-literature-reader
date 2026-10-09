@@ -34,10 +34,10 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.20';
+const APP_VER = 'v6.20.1';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
-const CACHE_VER = 11;
+const CACHE_VER = 12;
 
 /** 把 js-sdk 字段描述（可能为 {content:[{text}]} 或字符串）提取为纯文本提示词 */
 function descToText(d: any): string {
@@ -80,7 +80,10 @@ function setCache(key: string, fields: Record<string, string>) {
     const baseInfo = fields['基础信息'] || fields['文章信息'] || '';
     const referencesText = fields['相关文献'] || fields['参考文献'] || ''; // 缓存阶段可用已提的相关文献文本近似（或空）
     for (const [k, raw] of Object.entries(fields || {})) {
-      const s = normalizeSpecialFieldValue(k, String(raw ?? '')).trim();
+      let s = normalizeSpecialFieldValue(k, String(raw ?? '')).trim();
+      if (!s) continue;
+      // v6.20.1：关键词缓存前先清洗，避免元数据污染缓存
+      if (isKeywordField(k)) s = sanitizeKeywordValue(s);
       if (s && isFieldValueValid(k, s, undefined, { baseInfo, referencesText })) clean[k] = s;
     }
     localStorage.setItem(key, JSON.stringify({ fields: clean, guardVer: TITLE_GUARD_VER, cacheVer: CACHE_VER, ts: Date.now() }));
@@ -113,14 +116,16 @@ async function writeFields(
       // 特殊字段归一化（如英文标题：没有英文字母 → 统一写"无"）
       v = normalizeSpecialFieldValue(tf.name, v);
       if (!v.trim()) { emptyCount += 1; continue; }
-      if (isDescriptionEcho(v, tf.description)) { echoCount += 1; continue; }
+            // v6.20.1：description 可能是对象，统一转成文本
+      const tfDesc = descToText(tf.description).trim();
+      if (isDescriptionEcho(v, tfDesc)) { echoCount += 1; continue; }
       // v6.20：构造跨字段校验上下文（基础信息 + References + 同伴字段）
       const peerFields: Record<string, string> = {};
       for (const k of Object.keys(fields)) {
         if (k !== tf.name && fields[k]) peerFields[k] = String(fields[k]);
       }
       const extra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields };
-      // v6.20：中文题目/中文标题字段若直接复制英文标题（含英文且无中文）→ 强制清空触发重提
+      // v6.20.1：中文题目/中文标题字段若直接复制英文标题（含英文且无中文）→ 强制清空触发重提
       if (isChineseTitleField(tf.name) && /[a-zA-Z]/.test(v) && !/[\u4e00-\u9fa5]/.test(v)) { emptyCount += 1; continue; }
       if (!isFieldValueValid(tf.name, v, undefined, extra)) { emptyCount += 1; continue; }
       // v6.20：学术对话字段若与未来方向/关键发现/基础信息/核心论点高度重合 → 串味清空
@@ -138,7 +143,7 @@ async function writeFields(
         const curStr = (Array.isArray(cur) ? cur.map((s: any) => s?.text ?? s ?? '').join('') : String(cur ?? '')).trim();
       // 已有"有效且可信"的内容才跳过：表格里未经防呆确认的标题"无"/引文串不算 → 允许用重提的正确标题覆盖
       const curExtra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' };
-      const curValid = isFieldValueValid(tf.name, curStr, tf.description, curExtra) && !(titleNeedsRecheck(tf.name, curStr) && !titlesTrusted);
+      const curValid = isFieldValueValid(tf.name, curStr, tfDesc, curExtra) && !(titleNeedsRecheck(tf.name, curStr) && !titlesTrusted);
       if (curValid) { existingCount += 1; continue; }
       }
       await table.setCellValue(tf.fieldId, job.recordId, v.trim());
@@ -153,6 +158,7 @@ async function writeFields(
   // 否则会出现"新逻辑删了值，但表格里旧垃圾没人擦"——导出 Excel 时旧垃圾原样带出。
   for (const tf of effectiveFields) {
     try {
+      const tfDesc = descToText(tf.description).trim();
       const key = Object.keys(fields).find((k) => k.trim().toLowerCase() === tf.name.trim().toLowerCase());
       // v6.14：hasNew 必须是"有【有效】值"——缓存里存的拒答话术/元数据罗列虽非空，
       // 但会被写入校验拦下永远进不了表格；若把它们当"有值"跳过清理，旧垃圾就永远留在单元格里
@@ -168,14 +174,29 @@ async function writeFields(
       if (hasNew) continue; // 本次有有效值已正常写入，无需清理
       const rec = await table.getRecordById(job.recordId);
       const cur = rec.fields[tf.fieldId];
-      const curStr = (Array.isArray(cur) ? cur.map((s: any) => s?.text ?? s ?? '').join('') : String(cur ?? '')).trim();
+      let curStr = (Array.isArray(cur) ? cur.map((s: any) => s?.text ?? s ?? '').join('') : String(cur ?? '')).trim();
       if (!curStr) continue;
       const cleanPeerFields: Record<string, string> = {};
       for (const k2 of Object.keys(fields)) {
         if (k2 !== tf.name && fields[k2]) cleanPeerFields[k2] = String(fields[k2]);
       }
       const cleanExtra = { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: cleanPeerFields };
-      let curLooksGarbage = !isFieldValueValid(tf.name, curStr, tf.description, cleanExtra)
+      // v6.20.1：关键词旧值也做清洗，清洗后变干净了则写回而不是清空
+      if (isKeywordField(tf.name)) {
+        const cleanedKw = sanitizeKeywordValue(curStr);
+        if (cleanedKw && cleanedKw !== curStr) {
+          await table.setCellValue(tf.fieldId, job.recordId, cleanedKw);
+          clearedCount += 1;
+          continue;
+        }
+      }
+      // v6.20.1：中文题目/中文标题旧值若是纯英文（未翻译）→ 直接清空
+      if (isChineseTitleField(tf.name) && /[a-zA-Z]/.test(curStr) && !/[\u4e00-\u9fa5]/.test(curStr)) {
+        await table.setCellValue(tf.fieldId, job.recordId, '');
+        clearedCount += 1;
+        continue;
+      }
+      let curLooksGarbage = !isFieldValueValid(tf.name, curStr, tfDesc, cleanExtra)
         || (titleNeedsRecheck(tf.name, curStr) && !titlesTrusted)
         || !hardRejectGarbage(tf.name, curStr)
         || (isRelatedWorkField(tf.name) && !sanitizeMonographRelatedWork(curStr, referencesText));
@@ -200,7 +221,8 @@ async function writeFields(
         const altKey = Object.keys(fields).find((k) => k.trim().toLowerCase() === titleCnAltField.name.trim().toLowerCase());
         const altV = altKey ? fields[altKey] : undefined;
         const altS = altV == null ? '' : String(altV).trim();
-        if (altS && isFieldValueValid(titleCnAltField.name, altS, titleCnAltField.description, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: {} })) {
+        const altDesc = descToText(titleCnAltField.description).trim();
+        if (altS && isFieldValueValid(titleCnAltField.name, altS, altDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '', peerFields: {} })) {
           await table.setCellValue(titleCnField.fieldId, job.recordId, altS);
           successCount += 1;
         }
@@ -219,7 +241,8 @@ async function writeFields(
         const altKey = Object.keys(fields).find((k) => k.trim().toLowerCase() === goalAltField.name.trim().toLowerCase());
         const altV = altKey ? fields[altKey] : undefined;
         const altS = altV == null ? '' : String(altV).trim();
-        if (altS && isFieldValueValid(goalAltField.name, altS, goalAltField.description, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) {
+        const goalAltDesc = descToText(goalAltField.description).trim();
+        if (altS && isFieldValueValid(goalAltField.name, altS, goalAltDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) {
           await table.setCellValue(goalField.fieldId, job.recordId, altS);
           successCount += 1;
         }
@@ -431,10 +454,11 @@ export default function App() {
       // 精读重试：AI 返回无效值（未提及/拒答/占位符/引文串/编造话术）的字段，改用精读模式（单字段+全文+该字段自己的提示词）再试一次。
       // 标题/关键词/摘要/相关文献是高误报字段——批量模式下 AI 容易拿元数据凑数，故这四类字段即使返回了"看似有效"的值也要复核一次（信任精读结果）。
       const needsRetry = (f: TargetField): boolean => {
+        const fDesc = descToText(f.description).trim();
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === f.name.trim().toLowerCase());
         const v = k ? fields[k] : undefined;
         const s = v == null ? '' : String(v).trim();
-        if (!isFieldValueValid(f.name, v, f.description, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) return true;
+        if (!isFieldValueValid(f.name, v, fDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) return true;
         if (isTitleField(f.name) && s === '无') return true;
         // 高误报字段：批量结果有值也要精读复核（精读带全文+专项规则，可信度更高）
         return isTitleField(f.name) || isKeywordField(f.name) || isAbstractField(f.name) || isRelatedWorkField(f.name);
@@ -442,8 +466,9 @@ export default function App() {
       // 排序：无效值字段（必须重试出结果）优先，有值的高风险复核字段排后，防止 slice 截断把无效字段挤掉
       const retryAll = extractList.filter((f) => needsRetry(f));
       const retryInvalid = retryAll.filter((f) => {
+        const fDesc = descToText(f.description).trim();
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === f.name.trim().toLowerCase());
-        return !isFieldValueValid(f.name, k ? fields[k] : undefined, f.description, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' });
+        return !isFieldValueValid(f.name, k ? fields[k] : undefined, fDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' });
       });
       const retryRecheck = retryAll.filter((f) => !retryInvalid.includes(f));
       const retryFields = [...retryInvalid, ...retryRecheck].slice(0, 12);
@@ -460,7 +485,8 @@ export default function App() {
             if (!rf) continue;
             const s = normalizeSpecialFieldValue(rf.name, (typeof vRaw === 'string' ? vRaw : String(vRaw)).trim());
             const origKey = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === k.trim().toLowerCase());
-            if (isFieldValueValid(rf.name, s, rf.description, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: retryReferencesText || '' })) {
+            const rfDesc = descToText(rf.description).trim();
+            if (isFieldValueValid(rf.name, s, rfDesc, { baseInfo: fields['基础信息'] || fields['文章信息'] || '', referencesText: retryReferencesText || '' })) {
               // 精读结果有效 → 覆盖批量结果
               if (origKey) fields[origKey] = s; else fields[k] = s;
             } else if (retryInvalid.includes(rf)) {
@@ -472,7 +498,17 @@ export default function App() {
         } catch { /* 重试失败不影响主结果 */ }
       }
       // 与旧缓存合并（新结果优先），缓存始终保存"目前已知最全"的字段集
-      const mergedFields: Record<string, string> = { ...(partialCached ?? {}), ...fields };
+      // v6.20.1：旧缓存可能含错误值（如英文中文题目/元数据摘要），只合并其中仍有效的部分
+      const mergedFields: Record<string, string> = { ...fields };
+      if (partialCached) {
+        const baseInfo = fields['基础信息'] || fields['文章信息'] || partialCached['基础信息'] || partialCached['文章信息'] || '';
+        const refText = referencesText || partialCached['相关文献'] || partialCached['参考文献'] || '';
+        for (const [k, raw] of Object.entries(partialCached)) {
+          if (k in mergedFields || !raw) continue;
+          const s = normalizeSpecialFieldValue(k, String(raw)).trim();
+          if (s && isFieldValueValid(k, s, undefined, { baseInfo, referencesText: refText })) mergedFields[k] = s;
+        }
+      }
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
       const elapsedStr = elapsed >= 60 ? `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒` : `${elapsed} 秒`;
       setAiReturnPreview(
