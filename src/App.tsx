@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
-import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField } from './lib/ai';
+import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.20.8';
+const APP_VER = 'v6.20.9';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -533,28 +533,78 @@ export default function App() {
           }
         } catch { /* 重试失败不影响主结果 */ }
       }
-      // v6.20.8：兜底回填——模型对摘要/期刊/相关文献可能返回空，但 frontMatter 或 References 区块已结构化解析出内容，直接利用
+      // v6.20.9：兜底回填——模型对摘要/期刊/相关文献可能返回空或"未提及"，但 frontMatter 或 References 区块已结构化解析出内容，直接利用
       for (const tf of extractList) {
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === tf.name.trim().toLowerCase());
-        const s = k ? String(fields[k] ?? '').trim() : '';
-        if (s) continue; // 已有值，不动
+        let s = k ? String(fields[k] ?? '').trim() : '';
+        s = stripFieldNamePrefix(tf.name, stripThinkTags(s));
+        if (s && !isEmptyValue(s)) continue; // 已有有效值，不动
         if (isAbstractField(tf.name) && frontMatterForJob.abstract) {
           const fallbackAbs = stripFieldNamePrefix(tf.name, stripThinkTags(frontMatterForJob.abstract)).trim();
           if (fallbackAbs && !looksLikeFabrication(fallbackAbs) && !looksLikeBaseInfoDump(tf.name, fallbackAbs, tableBaseInfoForJob || fields['基础信息'] || fields['文章信息'] || '')) {
             fields[k || tf.name] = fallbackAbs;
+            continue;
           }
         }
         if (isJournalField(tf.name) && frontMatterForJob.journal) {
           const fallbackJour = stripFieldNamePrefix(tf.name, stripThinkTags(frontMatterForJob.journal)).trim();
-          if (fallbackJour) fields[k || tf.name] = fallbackJour;
+          if (fallbackJour && !isEmptyValue(fallbackJour)) {
+            fields[k || tf.name] = fallbackJour;
+            continue;
+          }
         }
         if (isRelatedWorkField(tf.name) && referencesText && referencesText.length >= 20) {
-          const items = referencesText.split(/\r?\n/).map((x) => x.trim()).filter((x) => x.length >= 15);
+          // 优先取编号条目；没有编号则按行取前 3-5 条
+          const lines = referencesText.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+          const items = lines.filter((x) => x.length >= 15);
           if (items.length >= 1) {
             const pick = items.slice(0, Math.min(5, items.length)).join('\n');
             if (pick) fields[k || tf.name] = pick;
           }
+          continue;
         }
+        // v6.20.9：基础信息/文章信息字段兜底——若模型输出为空、未提及、章节简介，或缺少 frontMatter 已识别的标题/作者/年份，直接用 frontMatter 强制拼接一段结构化书目信息
+        if (isBaseInfoField(tf.name)) {
+          const hasKeyMeta = frontMatterForJob.titleCn || frontMatterForJob.titleEn || frontMatterForJob.authors || frontMatterForJob.journal || frontMatterForJob.year;
+          const looksLikeOutline = /第[一二三四五六七八九十\d]+章|chapter\s+\d+|目录|contents\b|前言|绪论|结语/i.test(s) && !/[《"'“”]/.test(s);
+          const hasTitle = (frontMatterForJob.titleCn && s.includes(frontMatterForJob.titleCn)) || (frontMatterForJob.titleEn && s.toLowerCase().includes(frontMatterForJob.titleEn.toLowerCase()));
+          const hasAuthor = frontMatterForJob.authors && s.replace(/[,，;；、]/g, '').includes(frontMatterForJob.authors.replace(/[,，;；、]/g, '').slice(0, 8));
+          const hasYear = frontMatterForJob.year && s.includes(frontMatterForJob.year);
+          if (hasKeyMeta && (!s || isEmptyValue(s) || looksLikeOutline || !hasTitle || !hasAuthor || !hasYear)) {
+            const parts: string[] = [];
+            if (frontMatterForJob.titleCn) parts.push(`《${frontMatterForJob.titleCn}》`);
+            if (frontMatterForJob.titleEn) parts.push(frontMatterForJob.titleEn);
+            if (frontMatterForJob.authors) parts.push(`${frontMatterForJob.authors} 著`);
+            if (frontMatterForJob.journal) parts.push(`发表于 ${frontMatterForJob.journal}`);
+            if (frontMatterForJob.year) parts.push(`${frontMatterForJob.year} 年`);
+            if (frontMatterForJob.doi) parts.push(`DOI: ${frontMatterForJob.doi}`);
+            if (frontMatterForJob.abstract) parts.push(`摘要：${frontMatterForJob.abstract.slice(0, 800)}`);
+            if (frontMatterForJob.keywords) parts.push(`关键词：${frontMatterForJob.keywords}`);
+            const fallbackBase = parts.filter(Boolean).join('，');
+            if (fallbackBase) fields[k || tf.name] = fallbackBase;
+          }
+        }
+      }
+      // v6.20.9：标题类字段最终清洗——防止 single 精读重试结果又把串味/错误值覆盖回来
+      for (const tf of extractList) {
+        const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === tf.name.trim().toLowerCase());
+        if (!k) continue;
+        let v = String(fields[k] ?? '').trim();
+        v = stripFieldNamePrefix(tf.name, stripThinkTags(v));
+        v = normalizeSpecialFieldValue(tf.name, v);
+        // 英文标题：中文文献（frontMatter 识别出中文标题且无英文标题）只能为"无"
+        if (isEnglishTitleField(tf.name) && !frontMatterForJob.titleEn && frontMatterForJob.titleCn) {
+          v = '无';
+        }
+        // 英文标题：frontMatter 未识别出英文标题，但值命中其他记录标题片段 → 串味，改为"无"
+        else if (isEnglishTitleField(tf.name) && !frontMatterForJob.titleEn && v && v !== '无' && opts.foreignSnippets?.some((s) => s && v.toLowerCase().includes(s.toLowerCase()))) {
+          v = '无';
+        }
+        // 标题类字段：命中其他记录标题片段视为串味清空
+        else if (isTitleField(tf.name) && v && v !== '无' && !isBaseInfoField(tf.name) && isLikelyForeignTitle(v, opts.foreignSnippets || [])) {
+          v = '';
+        }
+        fields[k] = v;
       }
       // 与旧缓存合并（新结果优先），缓存始终保存"目前已知最全"的字段集
       // v6.20.1：旧缓存可能含错误值（如英文中文题目/元数据摘要），只合并其中仍有效的部分
