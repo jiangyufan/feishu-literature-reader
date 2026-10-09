@@ -778,7 +778,7 @@ export function normalizeYearValue(fieldName: string, v: string): string {
   const s = (v || '').trim();
   if (!s || s === '无' || s === '未提及') return s;
   const m = s.match(/\b(19|20)\d{2}\b/);
-  return m ? m[1] : '';
+  return m ? m[0] : '';
 }
 
 /** 字段值是否为有效终值（可直接写入表格 / 视为"已提取"）。
@@ -876,7 +876,7 @@ function buildPrompt(text: string, fields: TargetField[]): { system: string; use
   // 英文标题类字段：纯中文文献没有英文标题，必须填"无"，严禁拿中文标题凑数
   const etFields = fields.filter((f) => isEnglishTitleField(f.name));
   const etRule = etFields.length
-    ? `\n- ${etFields.map((f) => `「${f.name}」`).join('、')}：如果文献本身没有英文（外文）标题（如纯中文论文、中文书籍），该字段值必须填 "无"，严禁把中文标题或中文书名当作英文标题填入；有英文标题时保留英文原文。`
+    ? `\n- ${etFields.map((f) => `「${f.name}」`).join('、')}：论文/期刊文章的英文标题通常位于首页最上方、作者名之上、字号最大的一行英文；如果文献本身没有英文（外文）标题（如纯中文论文、中文书籍），该字段值必须填 "无"，严禁把中文标题或中文书名当作英文标题填入；有英文标题时保留英文原文，不要翻译。禁止以"未提及"搪塞。`
     : '';
   // 标题类字段：必须是文献自身的标题，严禁把引文/出处串/特刊节点名当标题
   const titleFields = fields.filter((f) => isTitleField(f.name) && !isEnglishTitleField(f.name));
@@ -893,6 +893,11 @@ function buildPrompt(text: string, fields: TargetField[]): { system: string; use
   const absRule = absFields.length
     ? `\n- ${absFields.map((f) => `「${f.name}」`).join('、')}：概括文献的研究内容本身（研究问题、方法、主要发现/结论），80-200 字；严禁把以下元数据写进摘要：作者名、期刊名、卷期年份、投稿/接收/出版日期、出版社、ISBN、数据库名、文献篇数、书名页/版权页信息；严禁写成"本书为《XXX》，由XXX著，XXX出版社出版""本书是作者X的心得汇集""本文发表于X期刊""本文题为X"等版权页/题录复述句。摘要内容必须能在【文献全文】中找到依据，不得与${fields.some((f) => f.name.includes('基础信息')) ? '「基础信息」' : '其他书目信息'}重复；论文通常有 Abstract/摘要 栏，必须提取，不得以"未提及"搪塞。`
     : '';
+  // v6.20.3：期刊字段专门规则
+  const journalFields = fields.filter((f) => isJournalField(f.name));
+  const journalRule = journalFields.length
+    ? `\n- ${journalFields.map((f) => `「${f.name}」`).join('、')}：提取论文所发表的期刊名称（通常在首页/题头出现，如 "Journal of X" / "X 学报" / "Artnodes" 等）；专著/书籍没有期刊时填 "无"，不要写"未提及"；期刊名保留原文，不要翻译成中文。`
+    : '';
   // 相关文献字段：只允许原文 References 里真实存在的条目
   const rwFields = fields.filter((f) => isRelatedWorkField(f.name));
   const rwRule = rwFields.length
@@ -905,7 +910,7 @@ function buildPrompt(text: string, fields: TargetField[]): { system: string; use
     : '';
   return {
     system: `你是一位学术文献阅读助手。下面是一份文献（论文、专著或整本书）经解析得到的全文文本，共 ${text.length} 个字符，可能存在解析噪声。请基于文本内容如实作答，禁止编造文本中没有的信息。你没有联网能力，也不需要联网——所有答案都在文本里。`,
-    user: `请从以下文献全文中提取以下字段的内容，严格输出 JSON（不要任何多余说明、不要 markdown 代码块以外的内容）。\n\n【字段列表】每个条目第一行是字段名（JSON 键名必须严格使用该字段名），第二行是该字段的提取要求：\n${fieldList}\n\n要求：\n- 提取的内容必须真实来自【文献全文】：字段值中的每个事实（人名/数据/结论）都要能在原文中找到出处，严禁凭空编造或用外部知识补齐；\n- 所有字段值用简体中文填写（英文标题/作者/期刊名等专有名词保留原文）；\n- 若某字段在文中确实无法确定，值填 "未提及"；\n- 严禁全部字段都填 "未提及"，必须先从文本中认真提取；\n- JSON 键名只能是上面【字段列表】里的字段名，不能是描述文本；\n- 字段值中严禁出现任何 [xxx]、「……」、「...」等占位符或模板残留；\n- 如果某个字段在文献中确实只有概括性描述、没有具体实质内容，请直接填 "未提及"，不要 Echo 原始描述。\n- 空值只能填 "未提及" 这一个词，严禁自己编造"未提供文献全文""无作者信息""文中未找到"之类的说明性文字作为字段值。\n- 内容要具体、有信息量：写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；字段要求里有字数上限的，在上限内尽量写充实。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${adRule}\n\n【文献全文】\n${text}`,
+    user: `请从以下文献全文中提取以下字段的内容，严格输出 JSON（不要任何多余说明、不要 markdown 代码块以外的内容）。\n\n【字段列表】每个条目第一行是字段名（JSON 键名必须严格使用该字段名），第二行是该字段的提取要求：\n${fieldList}\n\n要求：\n- 提取的内容必须真实来自【文献全文】：字段值中的每个事实（人名/数据/结论）都要能在原文中找到出处，严禁凭空编造或用外部知识补齐；\n- 所有字段值用简体中文填写（英文标题/作者/期刊名等专有名词保留原文）；\n- 若某字段在文中确实无法确定，值填 "未提及"；\n- 严禁全部字段都填 "未提及"，必须先从文本中认真提取；\n- JSON 键名只能是上面【字段列表】里的字段名，不能是描述文本；\n- 字段值中严禁出现任何 [xxx]、「……」、「...」等占位符或模板残留；\n- 如果某个字段在文献中确实只有概括性描述、没有具体实质内容，请直接填 "未提及"，不要 Echo 原始描述。\n- 空值只能填 "未提及" 这一个词，严禁自己编造"未提供文献全文""无作者信息""文中未找到"之类的说明性文字作为字段值。\n- 内容要具体、有信息量：写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；字段要求里有字数上限的，在上限内尽量写充实。${etRule}${titleRule}${kwRule}${absRule}${journalRule}${rwRule}${adRule}\n\n【文献全文】\n${text}`,
   };
 }
 
@@ -973,8 +978,10 @@ async function callOnce(
     const absRule = isAbstractField(f.name)
       ? `\n- 特别规则：概括研究内容本身（问题/方法/发现），80-200 字；严禁写作者名、期刊/出版社、投稿出版日期、ISBN、数据库名等任何元数据；严禁写成"本论文题为…发表于…""本书是作者X的心得汇集""本文为《X》，由Y著"等版权页/题录复述句。若文献是论文，通常首页或正文前有 Abstract/摘要 栏，必须提取，禁止填"未提及"。`
       : '';
+    // v6.20.3：相关文献精读时直接把原文 References 区块喂给模型，避免它说找不到
+    const refBlock = isRelatedWorkField(f.name) ? extractReferencesBlock(text) : '';
     const rwRule = isRelatedWorkField(f.name)
-      ? `\n- 特别规则：只准从文末 "References" / "参考文献" 列表挑 3-5 条，每条单独一行原样著录（作者. 标题. 出处. 年份）；严禁编造、严禁任何搜索指引/拒答话术/超链接；期刊论文/综述文末通常有 References 栏，必须挑选真实条目列出，不得以"未提及"搪塞；只有无该列表的专著才只填 "未提及"，不要列 Wikipedia、Google Scholar、ResearchGate、Amazon、豆瓣 或任何外部网址。`
+      ? `\n- 特别规则：只准从文末 "References" / "参考文献" 列表挑 3-5 条，每条单独一行原样著录（作者. 标题. 出处. 年份）；严禁编造、严禁任何搜索指引/拒答话术/超链接；期刊论文/综述文末通常有 References 栏，必须挑选真实条目列出，不得以"未提及"搪塞；只有无该列表的专著才只填 "未提及"，不要列 Wikipedia、Google Scholar、ResearchGate、Amazon、豆瓣 或任何外部网址。${refBlock ? `\n\n【文末 References 区块原文（请仅从中挑选）】\n${refBlock.slice(0, 12000)}` : ''}`
       : '';
     // v6.20：学术对话精读规则
     const adRule = isAcademicDialogueField(f.name)
@@ -982,10 +989,14 @@ async function callOnce(
       : '';
     // v6.14 首页锚定：标题/作者几乎总在全文最开头，把开头单独再喂一遍，防止模型在长文里"找不到"而填"无"
     // v6.17：标题/作者首页锚定范围统一扩大到 3500 字（长综述/专著封面+版权页+目录可能占较大篇幅）
+    // v6.20.3：英文标题、期刊、发表年份、摘要、关键词也做首页锚定，这些字段信息几乎都在论文首页
     let anchorText = '';
-    if ((isTitleField(f.name) || isAuthorField(f.name)) && text.length > 3000) {
+    if ((isTitleField(f.name) || isAuthorField(f.name) || isEnglishTitleField(f.name) || isJournalField(f.name) || isYearField(f.name) || isAbstractField(f.name) || isKeywordField(f.name)) && text.length > 3000) {
       const anchorLen = 3500;
-      anchorText = `\n\n【全文最开头 ${anchorLen} 字（标题和作者通常就在这里，请优先在这里定位）】\n${text.slice(0, anchorLen)}`;
+      const fieldHint = isTitleField(f.name) || isAuthorField(f.name)
+        ? '标题和作者通常就在这里，请优先在这里定位'
+        : '本字段所需信息（标题/作者/期刊/年份/摘要/关键词）通常位于首页或正文前部，请优先在此范围内定位';
+      anchorText = `\n\n【全文最开头 ${anchorLen} 字（${fieldHint}）】\n${text.slice(0, anchorLen)}`;
     }
     user = `请从以下文献全文中，严格按下方要求提取唯一字段「${f.name}」的内容。\n\n【本字段的提取要求】\n${desc}\n\n提取规则：\n- 用简体中文填写（专有名词如作者/期刊/机构名保留原文）；\n- 必须先通读全文、定位与该字段相关的所有信息，再综合给出最准确、最完整的答案；\n- 内容要具体、有信息量，写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；\n- 若文中确实完全没有该字段相关信息，只填 "未提及" 一个词，严禁自己编造"未提供文献全文""文中未找到"等说明性文字；\n- 答案中严禁出现 [xxx]、「……」、「...」等占位符；\n- 直接输出该字段的值（一句话或一段，无需 JSON 包裹、无需重复字段名）。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${anchorText}${adRule}\n\n【文献全文】\n${text}`;
   } else {
@@ -1200,8 +1211,8 @@ export function sanitizeMonographRelatedWork(v: string, refBlock?: string): stri
   const s = (v || '').trim();
   if (!s) return s;
   if (s === '未提及' || s === '无') return s;
-  // v6.18：无 refBlock 时任何非空值都清空，只保留"未提及"/"无"
-  if (!refBlock || refBlock.length < 20) return '';
+  // v6.20.3：无 refBlock 时任何非空值都清空，并规范化为"未提及"（让用户明确知道是没有 References）
+  if (!refBlock || refBlock.length < 20) return '未提及';
   // 有 References 区块 → 走普通校验，这里不清空
   if (isRelatedWorkValuePlausible(s, refBlock)) return s;
   // 其余清空
