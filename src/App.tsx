@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
-import { extractFieldsAuto, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk } from './lib/ai';
+import { extractFieldsAuto, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -34,10 +34,10 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.20.1';
+const APP_VER = 'v6.20.2';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
-const CACHE_VER = 12;
+const CACHE_VER = 13;
 
 /** 把 js-sdk 字段描述（可能为 {content:[{text}]} 或字符串）提取为纯文本提示词 */
 function descToText(d: any): string {
@@ -84,6 +84,9 @@ function setCache(key: string, fields: Record<string, string>) {
       if (!s) continue;
       // v6.20.1：关键词缓存前先清洗，避免元数据污染缓存
       if (isKeywordField(k)) s = sanitizeKeywordValue(s);
+      // v6.20.2：作者/年份字段缓存前先清洗
+      if (isAuthorField(k)) s = sanitizeAuthorValue(s);
+      if (isYearField(k)) s = normalizeYearValue(k, s);
       if (s && isFieldValueValid(k, s, undefined, { baseInfo, referencesText })) clean[k] = s;
     }
     localStorage.setItem(key, JSON.stringify({ fields: clean, guardVer: TITLE_GUARD_VER, cacheVer: CACHE_VER, ts: Date.now() }));
@@ -134,6 +137,10 @@ async function writeFields(
       v = hardRejectGarbage(tf.name, v);
       // v6.16.6：关键词按分隔符切分后逐条过滤元数据片段
       if (isKeywordField(tf.name)) v = sanitizeKeywordValue(v);
+      // v6.20.2：作者字段写表前强制清洗
+      if (isAuthorField(tf.name)) v = sanitizeAuthorValue(v);
+      // v6.20.2：年份字段写表前归一化
+      if (isYearField(tf.name)) v = normalizeYearValue(tf.name, v);
       if (isRelatedWorkField(tf.name)) v = sanitizeMonographRelatedWork(v, referencesText);
       // v6.18：命中其他记录标题片段 → 串味垃圾清空（基础信息字段除外）
       if (v && !isBaseInfoField(tf.name) && isLikelyForeignTitle(v, foreignSnippets || [])) v = '';
