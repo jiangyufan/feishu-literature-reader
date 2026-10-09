@@ -24,7 +24,7 @@ export interface ProviderConfig {
   models: string[];
 }
 
-export type ProviderId = 'siliconflow' | 'kimi';
+export type ProviderId = 'siliconflow' | 'kimi' | 'custom';
 
 export interface AiConfig {
   provider: ProviderId;
@@ -136,12 +136,20 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
     browserDirect: true,
     models: KIMI_MODELS,
   },
+  custom: {
+    label: '自定义 OpenAI 兼容接口',
+    baseUrl: '', // 用户填写，部署时无默认值
+    apiKeyPlaceholder: 'sk-xxxxxxxx（任意 OpenAI 兼容平台 API key）',
+    browserDirect: true, // 大多数平台需用户自行处理 CORS；这里默认 true，失败时再提示
+    models: [], // 模型名由用户自由输入
+  },
 };
 
 /**
  * 模型下拉框显示名：给实测结论加标注
  */
 export function modelLabel(m: string): string {
+  if (!m) return m;
   if (m === 'deepseek-ai/DeepSeek-V4-Flash') return `${m}（实测最快·推荐）`;
   // 所有 Kimi K2/K3 系模型实测解码慢（单批 14.7万字符约 3 分钟），一律标注
   if (/kimi/i.test(m)) return `${m}（实测慢·约 3 分钟/批，建议用硅基流动 + DeepSeek-V4-Flash）`;

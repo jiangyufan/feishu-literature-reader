@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.20.11';
+const APP_VER = 'v6.21.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -283,6 +283,9 @@ export default function App() {
   const [provider, setProvider] = useState<ProviderId>('siliconflow');
   const [apiKey, setApiKey] = useState('');
   const [model, setModel] = useState(PROVIDERS.siliconflow.models[0]);
+  // 自定义 OpenAI 兼容接口配置
+  const [customBaseUrl, setCustomBaseUrl] = useState('');
+  const [customModel, setCustomModel] = useState('');
   // 解析字符数统计（调试用）
   const [parsedChars, setParsedChars] = useState<number | null>(null);
   // 最近一次解析的文本质量诊断 + 样本（调试用）
@@ -326,9 +329,16 @@ export default function App() {
       if (saved.apiKey) setApiKey(saved.apiKey);
       if (saved.model) {
         // 如果保存的模型当前 provider 没有，则 fallback 到该 provider 第一个
-        const list = PROVIDERS[saved.provider as ProviderId || provider].models;
-        setModel(list.includes(saved.model) ? saved.model : list[0]);
+        const savedProvider = saved.provider as ProviderId || provider;
+        if (savedProvider === 'custom') {
+          setModel(saved.model);
+        } else {
+          const list = PROVIDERS[savedProvider].models;
+          setModel(list.includes(saved.model) ? saved.model : list[0]);
+        }
       }
+      if (saved.customBaseUrl) setCustomBaseUrl(saved.customBaseUrl);
+      if (saved.customModel) setCustomModel(saved.customModel);
       // 旧版本配置（_cfgVer !== CFG_VER）不恢复 onlyEmpty，让它回到默认"不勾选"
       if (saved._cfgVer === CFG_VER && typeof saved.onlyEmpty === 'boolean') setOnlyEmpty(saved.onlyEmpty);
     } catch { /* ignore */ }
@@ -368,7 +378,12 @@ export default function App() {
   };
 
   const saveCfg = (p: ProviderId, k: string, m: string, oe: boolean) => {
-    localStorage.setItem(LS_KEY, JSON.stringify({ provider: p, apiKey: k, model: m, onlyEmpty: oe, _cfgVer: CFG_VER }));
+    const payload: any = { provider: p, apiKey: k, model: m, onlyEmpty: oe, _cfgVer: CFG_VER };
+    if (p === 'custom') {
+      payload.customBaseUrl = customBaseUrl;
+      payload.customModel = customModel;
+    }
+    localStorage.setItem(LS_KEY, JSON.stringify(payload));
   };
 
   // 单条记录处理：缓存命中则秒出；否则 下载→解析→AI提取→（可选）写回→缓存
@@ -685,11 +700,16 @@ export default function App() {
   const run = useCallback(async () => {
     if (!tableId || !attachFieldId) { Toast.warning({ content: '请先选择数据表和附件字段' }); return; }
     if (!apiKey) { Toast.warning({ content: `请填写 ${PROVIDERS[provider].label} API Key` }); return; }
+    if (provider === 'custom') {
+      if (!customBaseUrl.trim()) { Toast.warning({ content: '请填写自定义接口 Base URL' }); return; }
+      if (!customModel.trim()) { Toast.warning({ content: '请填写自定义模型名' }); return; }
+      PROVIDERS.custom.baseUrl = customBaseUrl.trim();
+    }
     const effectiveFields = targetFields;
     if (!effectiveFields.length) { Toast.warning({ content: '当前表没有可提取的文本字段（请先建好带提示词的文本字段）' }); return; }
     // 强制重新提取 = 忽略缓存 + 覆盖已有内容（否则“仅填充空字段”会拦住写入，让人误以为没重新提取）
     const effOnlyEmpty = onlyEmpty && !forceRefresh;
-    saveCfg(provider, apiKey, model, onlyEmpty);
+    saveCfg(provider, apiKey, provider === 'custom' ? customModel : model, onlyEmpty);
     setRunning(true);
     const ac = new AbortController();
     abortRef.current = ac;
@@ -755,21 +775,26 @@ export default function App() {
       for (const job of jobs) {
         if (ac.signal.aborted) break;
         if (job.skipped) continue;
-        await processJob(job, table, ac, { write: true, useCache: true, forceRefresh, effectiveFields, extractMode, parseLimit, onlyEmpty: effOnlyEmpty, onlyFields: job.onlyFields, provider, apiKey, model, foreignSnippets });
+        await processJob(job, table, ac, { write: true, useCache: true, forceRefresh, effectiveFields, extractMode, parseLimit, onlyEmpty: effOnlyEmpty, onlyFields: job.onlyFields, provider, apiKey, model: provider === 'custom' ? customModel : model, foreignSnippets });
       }
     } catch (e: any) {
       Toast.error({ content: `执行出错：${String(e?.message || e)}` });
     } finally {
       setRunning(false);
     }
-  }, [tableId, attachFieldId, apiKey, model, onlyEmpty, targetFields, extractMode, parseLimit, skipThreshold, forceRefresh, processJob]);
+  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, onlyEmpty, targetFields, extractMode, parseLimit, skipThreshold, forceRefresh, processJob]);
 
   const runPreExtract = useCallback(async () => {
     if (!tableId || !attachFieldId) { Toast.warning({ content: '请先选择数据表和附件字段' }); return; }
     if (!apiKey) { Toast.warning({ content: `请填写 ${PROVIDERS[provider].label} API Key` }); return; }
+    if (provider === 'custom') {
+      if (!customBaseUrl.trim()) { Toast.warning({ content: '请填写自定义接口 Base URL' }); return; }
+      if (!customModel.trim()) { Toast.warning({ content: '请填写自定义模型名' }); return; }
+      PROVIDERS.custom.baseUrl = customBaseUrl.trim();
+    }
     const effectiveFields = targetFields;
     if (!effectiveFields.length) { Toast.warning({ content: '当前表没有可提取的文本字段' }); return; }
-    saveCfg(provider, apiKey, model, onlyEmpty);
+    saveCfg(provider, apiKey, provider === 'custom' ? customModel : model, onlyEmpty);
     setPrerunning(true);
     const ac = new AbortController();
     abortRef.current = ac;
@@ -786,7 +811,7 @@ export default function App() {
       if (!jobs.length) { Toast.warning({ content: '未找到带附件的记录' }); setPrerunning(false); return; }
       for (const job of jobs) {
         if (ac.signal.aborted) break;
-        await processJob(job, table, ac, { write: false, useCache: true, forceRefresh: false, effectiveFields, extractMode, parseLimit, onlyEmpty, provider, apiKey, model });
+        await processJob(job, table, ac, { write: false, useCache: true, forceRefresh: false, effectiveFields, extractMode, parseLimit, onlyEmpty, provider, apiKey, model: provider === 'custom' ? customModel : model });
       }
       Toast.success({ content: `后台预提取完成，已缓存 ${jobs.length} 篇；点“开始批量提取”即可秒出` });
     } catch (e: any) {
@@ -794,7 +819,7 @@ export default function App() {
     } finally {
       setPrerunning(false);
     }
-  }, [tableId, attachFieldId, apiKey, model, onlyEmpty, targetFields, extractMode, parseLimit, processJob]);
+  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, onlyEmpty, targetFields, extractMode, parseLimit, processJob]);
 
 
   const doneCount = recs.filter((r) => r.status === 'done').length;
@@ -869,7 +894,12 @@ export default function App() {
             onChange={(v) => {
               const p = v as ProviderId;
               setProvider(p);
-              setModel(PROVIDERS[p].models[0]);
+              if (p === 'custom') {
+                // 切换到自定义：保持已有自定义模型名，若无则清空
+                setModel(customModel || '');
+              } else {
+                setModel(PROVIDERS[p].models[0]);
+              }
             }}
             style={{ width: '100%' }}
             optionList={Object.entries(PROVIDERS).map(([k, p]) => ({ label: p.label, value: k }))}
@@ -883,13 +913,33 @@ export default function App() {
             placeholder={PROVIDERS[provider].apiKeyPlaceholder}
           />
         </Form.Slot>
+        {provider === 'custom' && (
+          <Form.Slot label="自定义接口 Base URL">
+            <Input
+              value={customBaseUrl}
+              onChange={(v) => setCustomBaseUrl(v)}
+              placeholder="https://api.example.com/v1（需以 /v1 结尾，OpenAI 兼容）"
+            />
+          </Form.Slot>
+        )}
         <Form.Slot label="模型">
-          <Select
-            value={model}
-            onChange={(v) => setModel(v as string)}
-            style={{ width: '100%' }}
-            optionList={PROVIDERS[provider].models.map((m) => ({ label: modelLabel(m), value: m }))}
-          />
+          {provider === 'custom' ? (
+            <Input
+              value={customModel}
+              onChange={(v) => {
+                setCustomModel(v);
+                setModel(v); // 保持 model 与 customModel 同步，便于传给 AI 层
+              }}
+              placeholder="gpt-4o、claude-3-5-sonnet 等模型名"
+            />
+          ) : (
+            <Select
+              value={model}
+              onChange={(v) => setModel(v as string)}
+              style={{ width: '100%' }}
+              optionList={PROVIDERS[provider].models.map((m) => ({ label: modelLabel(m), value: m }))}
+            />
+          )}
         </Form.Slot>
         {provider === 'kimi' && (
           <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连（v6.3 修复）。但注意：Kimi 的 /v1/files 上传与读取接口因 CORS 无法在前端直连，本插件仍用浏览器解析 + 模型提取；且 Kimi 模型解码慢（实测约 3 分钟/批），追求速度建议切换到「硅基流动 + DeepSeek-V4-Flash」。" />
