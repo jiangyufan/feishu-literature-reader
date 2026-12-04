@@ -81,6 +81,8 @@ const SILICONFLOW_MODELS = [
   'Pro/deepseek-ai/DeepSeek-V3',
   // 美团
   'meituan-longcat/LongCat-2.0',
+  // 阶跃星辰：2026-12 实测硅基流动单价最低档（$0.1/$0.3 每百万token），262K 上下文
+  'stepfun-ai/Step-3.5-Flash',
   // 通义千问 Qwen3
   'Qwen/Qwen3.8-27B',
   'Qwen/Qwen3.8-2.4T-A95B',
@@ -183,15 +185,18 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
  */
 export function modelLabel(m: string): string {
   if (!m) return m;
-  if (m === 'deepseek-ai/DeepSeek-V4-Flash') return `${m}（实测最快·推荐）`;
+  if (m === 'deepseek-ai/DeepSeek-V4-Flash') return `${m}（实测最快·推荐·约¥1/¥2 每百万token）`;
+  // 2026-12 价目页：GLM-5.3-Flash 硅基流动标价 $0.1/$0.4（约¥0.7/¥2.9），1M 上下文同价位最长
+  if (m === 'zai-org/GLM-5.3-Flash') return `${m}（免费档友好·1M 上下文·超长文献推荐）`;
   // V4.1-Flash：能力更强（图像+文本、推理/编程/智能体），输出更短更快，适合复杂字段提取
   if (m === 'deepseek-ai/DeepSeek-V4.1-Flash') return `${m}（V4.1 升级·强推理更快·推荐）`;
   // GLM-5.3-Flash：快版旗舰，1M 上下文，适合超长文献
-  if (m === 'zai-org/GLM-5.3-Flash') return `${m}（1M 上下文·长文献推荐）`;
   // GLM-5.3 / GLM-5.2：旗舰全能，质量优先
   if (m === 'zai-org/GLM-5.3' || m === 'zai-org/GLM-5.2') return `${m}（旗舰全能·质量优先）`;
   // Xing4.1-Preview：国产算力训练，代码与长程 Agent 场景
-  if (m === 'XingChenAGI/Xing4.1-Preview') return `${m}（国产算力·长程任务）`;
+  if (m === 'XingChenAGI/Xing4.1-Preview') return `${m}（免费·285B MoE·1M 上下文·零成本首选）`;
+  // 阶跃 Step-3.5-Flash：2026-12 价目页最低价档，性价比极高
+  if (m === 'stepfun-ai/Step-3.5-Flash') return `${m}（性价比王·约¥0.7/¥2.2 每百万token·262K）`;
   // Hy4-preview：平台公告 2026-12-07 下线，明确提示避免误选
   if (m === 'tencent/Hy4-preview') return `${m}（⚠️ 平台公告 12-07 下线，请尽快切换）`;
   // v6.24.2：Kimi K3.1 系列（2026-12 官方定价页核对）
