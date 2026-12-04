@@ -1613,8 +1613,8 @@ export async function testConnection(
   const steps: { name: string; ok: boolean; detail: string; ms: number }[] = [];
   const provider = PROVIDERS[cfg.provider];
 
-  // 1) Key 格式检查
-  const keyOk = /^sk-[A-Za-z0-9]{8,}$/.test(cfg.apiKey.trim()) || cfg.provider === 'custom';
+  // 1) Key 格式检查（v6.27.2：允许连字符——Kimi 的 key 是 sk-ms-xxx 这种带段的形式，之前被误判为格式错误）
+  const keyOk = /^sk-[A-Za-z0-9_-]{8,}$/.test(cfg.apiKey.trim()) || cfg.provider === 'custom';
   steps.push({ name: 'API Key 格式', ok: keyOk, detail: keyOk ? 'sk- 前缀有效' : '应为 sk- 开头的密钥，请检查是否复制完整', ms: 0 });
 
   // 2) chat/completions 连通性 + 鉴权（1 token 极小请求）

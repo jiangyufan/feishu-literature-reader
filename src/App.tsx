@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.27.1';
+const APP_VER = 'v6.27.2';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -1253,7 +1253,7 @@ export default function App() {
           )}
         </Form.Slot>
         {provider === 'kimi' && (
-          <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连（v6.3 修复）。但注意：Kimi 的 /v1/files 上传与读取接口因 CORS 无法在前端直连，本插件仍用浏览器解析 + 模型提取；且 Kimi 模型解码慢（实测约 3 分钟/批），追求速度建议切换到「硅基流动 + DeepSeek-V4-Flash」。" />
+          <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连（v6.3 修复）。Kimi 模型解码慢（k3.1-pro 实测约 3 分钟/批），扫描件 OCR 逐页转录也会比较久——纯速度优先建议切「硅基流动 + DeepSeek-V4-Flash」或「DeepSeek 官方」（扫描件走 Files API 服务端直读，无需逐页 OCR）。" />
         )}
         {provider === 'deepseek' && (
           <Banner type="info" closeIcon={null} description="DeepSeek 官方（v6.26.0）：文字版 PDF 本地解析后交 deepseek-flash 提取；扫描件自动上传官方 Files API 服务端直读（原生支持扫描件，无需逐页转录），失败才回退逐页视觉转录。调试：下方「运行日志」实时显示每一步耗时与错误。" />
