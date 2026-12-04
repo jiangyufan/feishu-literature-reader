@@ -168,9 +168,10 @@ export interface RenderedPage {
   dataUrl: string;
 }
 
-/** v6.23：读取 PDF 总页数（不解析文本，轻量） */
+/** v6.23：读取 PDF 总页数（不解析文本，轻量）。
+ *  v6.23.2：pdfjs 会 detach 传入的 buffer，这里先克隆再喂，保证调用方的 buffer 不失效。 */
 export async function getPdfPageCount(data: ArrayBuffer): Promise<number> {
-  const doc = await pdfjsLib.getDocument({ data }).promise;
+  const doc = await pdfjsLib.getDocument({ data: data.slice(0) }).promise;
   const n = doc.numPages;
   await doc.destroy();
   return n;
@@ -179,7 +180,7 @@ export async function getPdfPageCount(data: ArrayBuffer): Promise<number> {
 /**
  * v6.23：渲染指定页（1 基索引）为离屏 canvas 上的 JPEG data URL（默认 2.2x 缩放）。
  * 注意：pdfjs 会 detach 传入的 ArrayBuffer，因此这里先做一份克隆，
- * 保证调用方持有的 buf 不失效（后续 extractFrontMatter / extractReferencesBlock 还要用）。
+ * 保证调用方持有的 buf 不失效——本函数与 getPdfPageCount 对调用方均为无副作用。
  */
 export async function renderPageImages(
   data: ArrayBuffer,

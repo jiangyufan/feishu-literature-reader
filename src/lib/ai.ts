@@ -1339,7 +1339,8 @@ export async function ocrPdfPages(
   onProgress?: (page: number, total: number) => void
 ): Promise<{ text: string; pages: number; ocrPages: number; failPages: number }> {
   const { renderPageImages, getPdfPageCount } = await import('./pdf');
-  const total = await getPdfPageCount(data.slice(0));
+  // v6.23.2：getPdfPageCount 内部做克隆，不会 detach 调用方的 data
+  const total = await getPdfPageCount(data);
   const results = new Map<number, string>();
   let failPages = 0;
   const CONC = 2;
@@ -1351,7 +1352,8 @@ export async function ocrPdfPages(
       let pageText = '';
       for (let attempt = 0; attempt <= 2 && !pageText; attempt++) {
         try {
-          const pages = await renderPageImages(data.slice(0), [p], attempt === 0 ? 2.2 : 1.4);
+          // v6.23.2：renderPageImages 内部已对 data 做克隆（不 detach 调用方 buffer），此处直接传
+          const pages = await renderPageImages(data, [p], attempt === 0 ? 2.2 : 1.4);
           if (!pages.length) break;
           const t = await callVisionOnce(pages[0].dataUrl, `这是第 ${p}/${total} 页`, cfg, signal);
           if (t && t.length > 2) pageText = t;
@@ -1379,7 +1381,6 @@ export async function ocrPdfPages(
   const text = ordered.join('\n').replace(/\n{4,}/g, '\n\n\n');
   return { text, pages: total, ocrPages: total - failPages, failPages };
 }
-
 // ========== 提取管线 ==========
 
 /** 调用单次 chat/completions 提取一批字段
