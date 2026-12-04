@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.26.5';
+const APP_VER = 'v6.27.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -738,12 +738,16 @@ export default function App() {
       }
       // 精读重试：AI 返回无效值（未提及/拒答/占位符/引文串/编造话术）的字段，改用精读模式（单字段+全文+该字段自己的提示词）再试一次。
       // 标题/关键词/摘要/相关文献是高误报字段——批量模式下 AI 容易拿元数据凑数，故这四类字段即使返回了"看似有效"的值也要复核一次（信任精读结果）。
+      // v6.27.0：eco（省费用）模式下跳过"有值也复核"——每多复核一个字段就多一次全文调用的钱；
+      // eco 只对返回无效值的字段做最后一次精读补救（保底可用），有值的直接信任批量结果。
+      const recheckEnabled = opts.extractMode !== 'eco';
       const needsRetry = (f: TargetField): boolean => {
         const fDesc = descToText(f.description).trim();
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === f.name.trim().toLowerCase());
         const v = k ? fields[k] : undefined;
         const s = v == null ? '' : String(v).trim();
         if (!isFieldValueValid(f.name, v, fDesc, { baseInfo: tableBaseInfoForJob || fields['基础信息'] || fields['文章信息'] || '', referencesText: referencesText || '' })) return true;
+        if (!recheckEnabled) return false;
         if (isTitleField(f.name) && s === '无') return true;
         // 高误报字段：批量结果有值也要精读复核（精读带全文+专项规则，可信度更高）
         return isTitleField(f.name) || isKeywordField(f.name) || isAbstractField(f.name) || isRelatedWorkField(f.name);
@@ -761,7 +765,7 @@ export default function App() {
         const invalidMsg = retryInvalid.length ? `${retryInvalid.length} 个无效` : '';
         const recheckMsg = retryRecheck.length ? `${retryRecheck.length} 个待复核` : '';
         setState({ status: 'generating', message: `精读重试中（${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')}：${retryFields.map((f) => f.name).join('、')}），耗时与字段数成正比…` });
-        trace(`[精读] 触发复核：${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')} → ${retryFields.map((f) => f.name).join('、')}`);
+        trace(`[精读] 触发${recheckEnabled ? '复核' : '补救'}：${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')} → ${retryFields.map((f) => f.name).join('、')}`);
         try {
           const r2 = await extractFieldsAuto(workText, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single', undefined, opts.concurrency, cost);
           const retryReferencesText = r2.referencesText || referencesText || '';
@@ -784,6 +788,7 @@ export default function App() {
         } catch { /* 重试失败不影响主结果 */ }
       }
       // v6.20.9：兜底回填——模型对摘要/期刊/相关文献可能返回空或"未提及"，但 frontMatter 或 References 区块已结构化解析出内容，直接利用
+      // v6.27.0：eco 模式同样执行兜底回填（零成本、纯本地），保证缺漏字段仍有结构化数据兜底
       for (const tf of extractList) {
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === tf.name.trim().toLowerCase());
         let s = k ? String(fields[k] ?? '').trim() : '';
@@ -1262,9 +1267,13 @@ export default function App() {
               { label: '分批模式（每批 5 个字段·均衡·当前推荐）', value: 'chunk' },
               { label: '精读模式（逐字段精读·并发8·最准·最慢）', value: 'single' },
               { label: '快速模式（全部字段一次提取·最快≈30秒·字段多易错）', value: 'all' },
+              { label: '省费用模式（全部字段仅 1 次调用·最省token·适合大批量）', value: 'eco' },
             ]}
           />
         </Form.Slot>
+        {extractMode === 'eco' && (
+          <Banner type="warning" closeIcon={null} description="省费用模式：全部字段只调用 1 次 AI，并跳过「有值也复核」（每多复核一个字段就多一次全文调用的费用），仅对提取失败的字段做一次精读补救。适合大批量跑数据；若某些字段质量不稳定，可切回分批/精读模式补提。" />
+        )}
         <Form.Slot label="解析字数上限（越小越快越省额度）">
           <Select
             value={parseLimit}
@@ -1291,7 +1300,7 @@ export default function App() {
             ]}
           />
         </Form.Slot>
-        <Form.Slot label="提取模式">
+        <Form.Slot label="提取模式（批量表格设置）">
           <Select
             value={extractMode}
             onChange={(v) => setExtractMode(v as ExtractMode)}
@@ -1300,6 +1309,7 @@ export default function App() {
               { label: '分批模式（每批 5 个字段·均衡·当前推荐）', value: 'chunk' },
               { label: '精读模式（逐字段精读·最准·最慢）', value: 'single' },
               { label: '快速模式（全部字段一次提取·最快≈30秒·字段多易错）', value: 'all' },
+              { label: '省费用模式（全部字段仅 1 次调用·最省token·适合大批量）', value: 'eco' },
             ]}
           />
         </Form.Slot>
@@ -1326,7 +1336,7 @@ export default function App() {
       </Form>
 
       {targetFields.length > 0 && (
-        <Collapsible title={`将提取全部 ${targetFields.length} 个字段（${extractMode === 'all' ? '快速模式' : extractMode === 'chunk' ? '分批模式' : '精读模式'}）`} style={{ margin: '6px 0' }}>
+        <Collapsible title={`将提取全部 ${targetFields.length} 个字段（${extractMode === 'all' ? '快速模式' : extractMode === 'eco' ? '省费用模式' : extractMode === 'chunk' ? '分批模式' : '精读模式'}）`} style={{ margin: '6px 0' }}>
           <ul style={{ margin: 4, paddingLeft: 18, maxHeight: 180, overflowY: 'auto', color: '#555' }}>
             {targetFields.map((f) => (
               <li key={f.fieldId}>

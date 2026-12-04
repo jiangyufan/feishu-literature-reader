@@ -1934,8 +1934,8 @@ async function callOnce(
   }
 }
 
-/** 提取模式：all=全部字段一次提取（快）；chunk=每批7个（均衡）；single=单字段逐个（最准、最慢） */
-export type ExtractMode = 'all' | 'chunk' | 'single';
+/** 提取模式：eco=省费用（全部字段1次调用+跳过有值复核·最省token）；all=全部字段一次提取（快，含复核）；chunk=每批5个（均衡）；single=单字段逐个（最准、最慢） */
+export type ExtractMode = 'all' | 'chunk' | 'single' | 'eco';
 
 /**
  * 按模式分批提取字段，逐批调用 AI 后合并结果。
@@ -1957,7 +1957,8 @@ export async function extractFields(
   concurrency?: number,
   cost?: { add: (usage: any) => void }
 ): Promise<ExtractResult & { usage: any }> {
-  const CHUNK = mode === 'all' ? fields.length : mode === 'single' ? 1 : 5;
+  // v6.27.0：eco（省费用）与 all 一样把全部字段塞进一次调用，区别在于 eco 会在 App 层跳过高误报字段的精读复核
+  const CHUNK = mode === 'all' || mode === 'eco' ? fields.length : mode === 'single' ? 1 : 5;
   const deep = mode === 'single';
   const chunks: TargetField[][] = [];
   for (let i = 0; i < fields.length; i += CHUNK) {
@@ -2021,7 +2022,7 @@ export async function extractFields(
 
   // 并行执行批次（single 模式默认 8 并发，与 all 模式总耗时接近但准确率更高；用户可通过 concurrency 调低避免 TPM）
   const CONCURRENCY = Math.max(1, Math.min(16, concurrency || (mode === 'single' ? 8 : 4)));
-  trace(`[提取] 开始：${mode === 'all' ? '全部一次' : mode === 'chunk' ? '分批×5' : '精读（单字段）'}，${fields.length} 字段 / ${chunks.length} 批，并发 ${CONCURRENCY}，文本 ${(text.length / 10000).toFixed(1)} 万字符`);
+  trace(`[提取] 开始：${mode === 'all' || mode === 'eco' ? '全部一次' : mode === 'chunk' ? '分批×5' : '精读（单字段）'}，${fields.length} 字段 / ${chunks.length} 批，并发 ${CONCURRENCY}，文本 ${(text.length / 10000).toFixed(1)} 万字符`);
   let next = 0;
   const workers = Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, async () => {
     while (next < chunks.length) {
