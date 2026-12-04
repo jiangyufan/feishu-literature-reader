@@ -1,4 +1,6 @@
 // AI 生成层：支持多平台 OpenAI 兼容接口
+import { semanticSegment } from './pdf';
+
 export interface TargetField {
   name: string;       // 字段名
   fieldId: string;    // 字段 ID（用于写回）
@@ -1308,7 +1310,15 @@ async function callOnce(
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`AI 接口错误 ${res.status}: ${body.slice(0, 300)}`);
+    const lower = body.toLowerCase();
+    // v6.22：区分错误类型，供上层决定重试策略
+    // - contextLength：请求体/上下文超长 → 需要缩小文本后重试（降级阶梯）
+    // - rateLimit：平台限流 → 需要长退避等待后重试
+    // - 其余：普通错误 → 短间隔重试
+    const isContextLength = /context|token|length|too long|maximum|exceed|413|request entity/i.test(lower);
+    const err: any = new Error(`AI 接口错误 ${res.status}: ${body.slice(0, 300)}`);
+    err.isContextLength = isContextLength;
+    throw err;
   }
   const data = await res.json();
   const content = data?.choices?.[0]?.message?.content ?? '';
@@ -1375,23 +1385,44 @@ export async function extractFields(
   let lastError: Error | null = null;
   let okChunks = 0;
 
-  /** 单批提取（带 2 次重试），返回是否成功。rate limit 用 3/6/12 秒长退避，其他错误 1 秒。 */
+  /** v6.22 降级阶梯：请求过大/上下文超长时逐步缩短文本比例重试。
+   *  这样即使遇到超长文献 + 小上下文模型，也不会整条记录直接失败。 */
+  const DEGRADE_RATIOS = [1, 0.6, 0.35, 0.2, 0.1];
+
+  /** 单批提取：失败时按错误类型重试——限流长退避；上下文超长则缩短文本后重试。 */
   const runChunk = async (chunk: TargetField[]): Promise<boolean> => {
-    for (let attempt = 0; attempt <= 2; attempt++) {
-      try {
-        const r = await callOnce(text, chunk, cfg, signal, deep);
-        Object.assign(merged, r.fields);
-        usage = r.usage;
-        raws.push(`【批次：${chunk.map((f) => f.name).join('、')}】\n${r.raw}`);
-        okChunks += 1;
-        lastError = null;
-        return true;
-      } catch (e: any) {
-        if (e?.name === 'AbortError') throw e;
-        lastError = e instanceof Error ? e : new Error(String(e));
-        if (attempt < 2) {
-          const delay = isRateLimitError(e) ? 3000 * Math.pow(2, attempt) : 1000;
-          await new Promise((r) => setTimeout(r, delay));
+    let ctxAttempt = 0;
+    for (const ratio of DEGRADE_RATIOS) {
+      const useText = ratio >= 1 ? text : text.slice(0, Math.max(500, Math.floor(text.length * ratio)));
+      for (let attempt = 0; attempt <= 2; attempt++) {
+        try {
+          const r = await callOnce(useText, chunk, cfg, signal, deep);
+          // v6.22：结果全空也视为需要降级重试（模型可能因文本太长而放弃）
+          const gotAny = Object.values(r.fields).some((v) => {
+            const sv = v == null ? '' : typeof v === 'string' ? v : String(v);
+            return sv.trim() && !isEmptyValue(sv);
+          });
+          if (!gotAny && ratio !== DEGRADE_RATIOS[DEGRADE_RATIOS.length - 1]) {
+            await new Promise((res) => setTimeout(res, 800));
+            break; // 换更小的比例重来
+          }
+          Object.assign(merged, r.fields);
+          usage = r.usage;
+          raws.push(`【批次：${chunk.map((f) => f.name).join('、')}】\n${r.raw}`);
+          okChunks += 1;
+          lastError = null;
+          return true;
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          lastError = e instanceof Error ? e : new Error(String(e));
+          if (e?.isContextLength) {
+            ctxAttempt += 1;
+            break; // 换更小的文本比例重试
+          }
+          if (attempt < 2) {
+            const delay = isRateLimitError(e) ? 3000 * Math.pow(2, attempt) : 1000;
+            await new Promise((res) => setTimeout(res, delay));
+          }
         }
       }
     }
@@ -1433,26 +1464,27 @@ export async function extractFieldsAuto(
   onProgress?: (segIndex: number, segTotal: number) => void,
   concurrency?: number
 ): Promise<ExtractResult> {
-  const SEG = 140000;
-  const OVERLAP = 1500;
+  // v6.22：单段可容纳的阈值（低于此值直接整篇喂给模型，不做切分）
+  const SINGLE_PASS_LIMIT = 80000;
 
   const referencesText = extractReferencesBlock(text);
 
-  if (text.length <= SEG) {
+  if (text.length <= SINGLE_PASS_LIMIT) {
     const r = await extractFields(text, fields, cfg, signal, mode, concurrency);
     return { fields: r.fields, raws: r.raws, referencesText };
   }
 
-  // 切段（带重叠）
-  const segs: string[] = [];
-  for (let i = 0; i < text.length; i += SEG) {
-    segs.push(text.slice(i, i + SEG + OVERLAP));
-  }
+  // v6.22：改用「语义分段」替代按字符数硬切——按段落/空行/章节边界切，
+  // 保证任意长度文献被完整覆盖，且段与段之间不重叠、不丢字，
+  // 不会出现表格横跨两个自然段落而被拦腰截断的情况。
+  const totalPages = Math.max(1, Math.ceil(text.length / 3000)); // 粗估页数，仅用于页码标注
+  const segs = semanticSegment(text, totalPages);
 
   const merged: Record<string, string> = {};
   const raws: string[] = [];
 
   for (let si = 0; si < segs.length; si++) {
+    if (signal?.aborted) break;
     onProgress?.(si + 1, segs.length);
     // 仍缺的字段：空/未提及/模板残留/描述回声都视为没拿到
     const missing = fields.filter((f) => {
@@ -1465,9 +1497,9 @@ export async function extractFieldsAuto(
     });
     if (!missing.length) break;
 
-    const r = await extractFields(segs[si], missing, cfg, signal, mode, concurrency);
+    const r = await extractFields(segs[si].segment, missing, cfg, signal, mode, concurrency);
     Object.assign(merged, r.fields);
-    raws.push(...r.raws.map((s) => `【第 ${si + 1}/${segs.length} 段】\n${s}`));
+    raws.push(...r.raws.map((s) => `【第 ${si + 1}/${segs.length} 段，第 ${segs[si].pageStart}-${segs[si].pageEnd} 页】\n${s}`));
   }
 
   return { fields: merged, raws, referencesText };

@@ -50,6 +50,118 @@ export async function parsePdf(
   return { text: parts.join('\n'), pages: total, truncated };
 }
 
+/** 语义分段配置 */
+export interface SegmentationOptions {
+  /** 单段目标最大字符数（默认 24000，喂给模型的安全量） */
+  maxTotalChars?: number;
+  /** 单段最多跨多少页（默认 12） */
+  maxPagesPerSeg?: number;
+  /** 单段最小字符数，太短的块会向后合并而不是丢弃（默认 1200） */
+  minCharsPerSeg?: number;
+}
+
+/** 把长文本按「自然语义边界」切成若干段：优先段落/空行/章节边界，而不是按字符数硬切。
+ *  这样任意长度（几十页到上千页）的文献都能被完整、无重叠、无遗漏地覆盖。 */
+export function semanticSegment(
+  text: string,
+  totalPages: number,
+  opts: SegmentationOptions = {}
+): { segment: string; pageStart: number; pageEnd: number }[] {
+  const maxTotalChars = opts.maxTotalChars ?? 24000;
+  const maxPagesPerSeg = opts.maxPagesPerSeg ?? 12;
+  const minCharsPerSeg = opts.minCharsPerSeg ?? 1200;
+
+  const allLines = (text || '').split('\n');
+  if (!allLines.length || !text || !text.trim()) return [];
+
+  // 平均每页多少行，用于估算页码
+  const linesPerPage = totalPages > 0 ? Math.max(1, Math.ceil(allLines.length / totalPages)) : 30;
+
+  // 找切分边界（行索引）
+  const boundaries: number[] = [];
+  let emptyRun = 0;
+  let sinceCut = 0;
+  let linesSinceCut = 0;
+
+  for (let i = 0; i < allLines.length; i++) {
+    const line = allLines[i];
+    const isEmpty = !line.trim();
+    emptyRun = isEmpty ? emptyRun + 1 : 0;
+    sinceCut += line.length + 1;
+    linesSinceCut++;
+
+    let hit = false;
+    // 1) 连续 3 行以上空行 → 明确的段落/章节分隔
+    if (emptyRun >= 3) hit = true;
+    // 2) 已积累较多字符且出现空行 → 段落边界
+    else if (sinceCut >= 12000 && emptyRun >= 2) hit = true;
+    // 3) 已积累足够长（防单段过大）
+    if (sinceCut >= maxTotalChars) hit = true;
+    // 4) 跨页过多
+    if (linesSinceCut >= maxPagesPerSeg * linesPerPage) hit = true;
+
+    if (hit && sinceCut >= minCharsPerSeg) {
+      boundaries.push(i);
+      sinceCut = 0;
+      linesSinceCut = 0;
+      emptyRun = 0;
+    }
+  }
+
+  // 兜底：整篇都没找到自然边界（比如没有空行的纯文本）→ 按页硬切，并向前吸附到最近的空行
+  if (!boundaries.length) {
+    const step = Math.max(1, Math.round(maxPagesPerSeg * linesPerPage));
+    for (let i = step; i < allLines.length; i += step) {
+      let segEnd = i;
+      let guard = 0;
+      while (segEnd > i - step && segEnd > 0 && allLines[segEnd].trim() && guard < 200) {
+        segEnd--;
+        guard++;
+      }
+      if (segEnd > 0) boundaries.push(segEnd);
+    }
+  }
+
+  // 生成段（保证严格连续、不重叠、不丢字）
+  const segments: { segment: string; pageStart: number; pageEnd: number }[] = [];
+  let lastCut = 0;
+  let pageAccum = 1;
+  let pending: string[] = [];
+
+  const push = (lines: string[]) => {
+    const seg = lines.join('\n');
+    const pageEnd = Math.min(
+      Math.max(1, totalPages || 1),
+      Math.max(1, pageAccum + Math.max(0, Math.ceil(lines.length / linesPerPage) - 1))
+    );
+    segments.push({ segment: seg, pageStart: pageAccum, pageEnd });
+    pageAccum = pageEnd + 1;
+  };
+
+  for (const bd of boundaries) {
+    const end = Math.min(bd + 1, allLines.length);
+    pending.push(...allLines.slice(lastCut, end));
+    lastCut = end;
+    const joined = pending.join('\n');
+    if (joined.trim().length < minCharsPerSeg) continue;
+    push(pending);
+    pending = [];
+  }
+  // 收尾：剩余内容
+  pending.push(...allLines.slice(lastCut));
+  const tail = pending.join('\n');
+  if (tail.trim()) {
+    if (!segments.length) {
+      push(pending);
+    } else {
+      const last = segments[segments.length - 1];
+      last.segment += '\n' + tail;
+    }
+  }
+
+  return segments;
+}
+
 /** 文本质量诊断结果 */
 export interface TextQuality {
   ok: boolean;          // 质量是否可用
