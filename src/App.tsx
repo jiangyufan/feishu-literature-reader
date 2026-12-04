@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.27.3';
+const APP_VER = 'v6.28.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -1020,11 +1020,21 @@ export default function App() {
       }
       setRecs(jobs);
       if (!jobs.length) { Toast.warning({ content: '未找到带附件的记录' }); setRunning(false); return; }
-      for (const job of jobs) {
-        if (ac.signal.aborted) break;
-        if (job.skipped) continue;
-        await processJob(job, table, ac, { write: true, useCache: true, forceRefresh, effectiveFields, extractMode, parseLimit, onlyEmpty: effOnlyEmpty, onlyFields: job.onlyFields, provider, apiKey, model: provider === 'custom' ? customModel : model, concurrency, foreignSnippets });
-      }
+      // v6.28.0：记录级并行——多记录同时处理（默认 2，上限 4）。
+      // 单条记录内部的 AI 字段提取已有并发设置；这里是把"下载→解析→OCR→AI→写回"整条流水线并行开多条，
+      // 记录间互不依赖、缓存按记录隔离，AI 调用次数不变、费用不变，只是总耗时大幅下降。
+      const RECORD_CONC = Math.max(1, Math.min(4, concurrency >= 8 ? 4 : concurrency >= 4 ? 3 : concurrency >= 2 ? 2 : 1));
+      trace(`[批量] 共 ${jobs.length} 条待处理记录，记录级并行 ${RECORD_CONC}`);
+      let rNext = 0;
+      const recordWorker = async () => {
+        while (rNext < jobs.length) {
+          if (ac.signal.aborted) return;
+          const job = jobs[rNext++];
+          if (job.skipped) continue;
+          await processJob(job, table, ac, { write: true, useCache: true, forceRefresh, effectiveFields, extractMode, parseLimit, onlyEmpty: effOnlyEmpty, onlyFields: job.onlyFields, provider, apiKey, model: provider === 'custom' ? customModel : model, concurrency, foreignSnippets });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(RECORD_CONC, jobs.length) }, recordWorker));
     } catch (e: any) {
       Toast.error({ content: `执行出错：${String(e?.message || e)}` });
     } finally {
@@ -1057,10 +1067,18 @@ export default function App() {
       }
       setRecs(jobs);
       if (!jobs.length) { Toast.warning({ content: '未找到带附件的记录' }); setPrerunning(false); return; }
-      for (const job of jobs) {
-        if (ac.signal.aborted) break;
-        await processJob(job, table, ac, { write: false, useCache: true, forceRefresh: false, effectiveFields, extractMode, parseLimit, onlyEmpty, provider, apiKey, model: provider === 'custom' ? customModel : model, concurrency });
-      }
+      // v6.28.0：预提取同样支持记录级并行（跟随并发设置推导，与正式提取一致）
+      const RECORD_CONC = Math.max(1, Math.min(4, concurrency >= 8 ? 4 : concurrency >= 4 ? 3 : concurrency >= 2 ? 2 : 1));
+      trace(`[预提取] 共 ${jobs.length} 条记录，记录级并行 ${RECORD_CONC}`);
+      let rNext = 0;
+      const recordWorker = async () => {
+        while (rNext < jobs.length) {
+          if (ac.signal.aborted) return;
+          const job = jobs[rNext++];
+          await processJob(job, table, ac, { write: false, useCache: true, forceRefresh: false, effectiveFields, extractMode, parseLimit, onlyEmpty, provider, apiKey, model: provider === 'custom' ? customModel : model, concurrency });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(RECORD_CONC, jobs.length) }, recordWorker));
       Toast.success({ content: `后台预提取完成，已缓存 ${jobs.length} 篇；点“开始批量提取”即可秒出` });
     } catch (e: any) {
       Toast.error({ content: `执行出错：${String(e?.message || e)}` });
