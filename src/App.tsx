@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality, getPdfPageCount } from './lib/pdf';
-import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, deepseekFileRead, isBaseInfoFieldName } from './lib/ai';
+import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, deepseekFileRead, testConnection, isBaseInfoFieldName } from './lib/ai';
 import { trace, setTraceHook } from './lib/trace';
 
 type RecState = {
@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.26.2';
+const APP_VER = 'v6.26.3';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -319,6 +319,9 @@ export default function App() {
   // v6.25.0：运行日志（调试阶段全链路可见）
   const [runLog, setRunLog] = useState<string[]>([]);
   const logRef = useRef<HTMLDivElement | null>(null);
+  // v6.26.3：连接测试状态与结果
+  const [testing, setTesting] = useState(false);
+  const [testResults, setTestResults] = useState<{ ok: boolean; steps: { name: string; ok: boolean; detail: string; ms: number }[] } | null>(null);
   useEffect(() => {
     setTraceHook((line) => setRunLog((prev) => [...prev.slice(-199), line]));
     return () => setTraceHook(null);
@@ -1173,6 +1176,42 @@ export default function App() {
             onChange={(v) => setApiKey(v)}
             placeholder={PROVIDERS[provider].apiKeyPlaceholder}
           />
+          <div style={{ marginTop: 6 }}>
+            <Button
+              size="small"
+              loading={testing}
+              onClick={async () => {
+                if (!apiKey.trim()) { Toast.warning({ content: '请先填写 API Key' }); return; }
+                setTesting(true);
+                setTestResults(null);
+                trace(`[测试] 开始自检：平台 ${PROVIDERS[provider].label}，模型 ${provider === 'custom' ? customModel : model}`);
+                try {
+                  const effectiveModel = model || PROVIDERS[provider].models[0];
+                  const r = await testConnection({ provider, apiKey: apiKey.trim(), model: provider === 'custom' ? (customModel || model) : effectiveModel });
+                  setTestResults(r);
+                  trace(`[测试] ${r.ok ? '✓ 全部通过' : '✗ 存在失败项'}：${r.steps.map((s) => `${s.name}=${s.ok ? '✓' : '✗'}`).join('，')}`);
+                  if (r.ok) Toast.success({ content: '连接测试全部通过，可以开始提取' });
+                  else Toast.error({ content: `「${r.steps.find((s) => !s.ok)?.name}」未通过，详情见下方` });
+                } catch (e: any) {
+                  Toast.error({ content: `测试出错：${String(e?.message || e).slice(0, 120)}` });
+                } finally { setTesting(false); }
+              }}
+            >
+              🔌 测试连接
+            </Button>
+          </div>
+          {testResults && (
+            <div style={{ marginTop: 8, fontSize: 12, border: '1px solid #e0e0e0', borderRadius: 6, overflow: 'hidden' }}>
+              {testResults.steps.map((s, i) => (
+                <div key={i} style={{ padding: '5px 8px', borderBottom: '1px solid #f0f0f0', background: s.ok ? '#f0fff4' : '#fff5f5' }}>
+                  <span style={{ color: s.ok ? '#1e7e34' : '#c0392b', fontWeight: 600 }}>{s.ok ? '✓' : '✗'}</span>{' '}
+                  <b>{s.name}</b>
+                  {s.ms > 0 && <span style={{ color: '#999' }}> · {(s.ms / 1000).toFixed(1)}s</span>}
+                  <div style={{ color: '#555', marginTop: 2, wordBreak: 'break-all' }}>{s.detail}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </Form.Slot>
         {provider === 'custom' && (
           <Form.Slot label="自定义接口 Base URL">

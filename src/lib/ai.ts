@@ -1581,6 +1581,110 @@ export async function deepseekFileRead(
   const pages = (text.match(/【第 \d+ 页】/g) || []).length;
   return { text: text.replace(/\n{4,}/g, '\n\n\n'), pages };
 }
+
+/**
+ * v6.26.3：连接自检（用户请求）——按平台逐步验证配置是否可用，每步结果都返回给 UI 显示。
+ * 返回各步骤的通过/失败与耗时；files 步骤仅 DeepSeek 官方执行。
+ */
+export async function testConnection(
+  cfg: AiConfig,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; steps: { name: string; ok: boolean; detail: string; ms: number }[] }> {
+  const steps: { name: string; ok: boolean; detail: string; ms: number }[] = [];
+  const provider = PROVIDERS[cfg.provider];
+
+  // 1) Key 格式检查
+  const keyOk = /^sk-[A-Za-z0-9]{8,}$/.test(cfg.apiKey.trim()) || cfg.provider === 'custom';
+  steps.push({ name: 'API Key 格式', ok: keyOk, detail: keyOk ? 'sk- 前缀有效' : '应为 sk- 开头的密钥，请检查是否复制完整', ms: 0 });
+
+  // 2) chat/completions 连通性 + 鉴权（1 token 极小请求）
+  const base = cfg.provider === 'custom' ? provider.baseUrl.replace(/\/$/, '') : provider.baseUrl;
+  const t1 = Date.now();
+  try {
+    const res = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+      body: JSON.stringify({
+        model: cfg.provider === 'custom' ? cfg.model : cfg.model,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    const ms = Date.now() - t1;
+    if (res.ok) {
+      steps.push({ name: `对话接口连通（${base}）`, ok: true, detail: `HTTP 200，模型 ${cfg.model} 可用`, ms });
+    } else {
+      const body = (await res.text().catch(() => '')).slice(0, 160);
+      const hint = res.status === 401 ? '鉴权失败：Key 无效或已删除' : res.status === 402 ? '余额不足：请到平台充值' : res.status === 404 ? `模型 ${cfg.model} 不存在，请核对模型名` : '服务返回错误';
+      steps.push({ name: `对话接口连通（${base}）`, ok: false, detail: `HTTP ${res.status}：${hint} ${body}`, ms });
+    }
+  } catch (e: any) {
+    if (e?.name === 'AbortError') throw e;
+    steps.push({ name: `对话接口连通（${base}）`, ok: false, detail: `网络错误：${String(e?.message || e).slice(0, 140)}（通常是浏览器无法直连该域名或网络波动）`, ms: Date.now() - t1 });
+  }
+
+  // 3) DeepSeek 官方：Files 上传 + file_id 引用（使用内置极小测试 PDF）
+  if (cfg.provider === 'deepseek') {
+    const pdfBinary = Uint8Array.from(atob(TEST_PDF_B64), (c) => c.charCodeAt(0));
+    const t3 = Date.now();
+    try {
+      const fd = new FormData();
+      fd.append('purpose', 'text_recognition');
+      fd.append('file', new Blob([pdfBinary], { type: 'application/pdf' }), 'connection-test.pdf');
+      const res = await fetch('https://api.deepseek.com/files', {
+        method: 'POST',
+        signal,
+        headers: { Authorization: `Bearer ${cfg.apiKey}` },
+        body: fd,
+      });
+      const ms = Date.now() - t3;
+      if (res.ok) {
+        const obj = await res.json();
+        const fileId = String(obj.id);
+        steps.push({ name: 'Files 上传（服务端解析）', ok: true, detail: `file_id=${fileId.slice(0, 28)}…：上传+解析成功`, ms });
+        // 3b) file_id 引用
+        const t4 = Date.now();
+        try {
+          const chat = await fetch('https://api.deepseek.com/chat/completions', {
+            method: 'POST',
+            signal,
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+            body: JSON.stringify({
+              model: cfg.model,
+              max_tokens: 4,
+              messages: [{ role: 'user', content: [{ type: 'file', file_id: fileId }, { type: 'text', text: '回复OK' }] }],
+            }),
+          });
+          const ms4 = Date.now() - t4;
+          if (chat.ok) {
+            steps.push({ name: 'file_id 引用转录', ok: true, detail: '扫描件直读链路全部可用 ✓', ms: ms4 });
+          } else {
+            const body = (await chat.text().catch(() => '')).slice(0, 160);
+            steps.push({ name: 'file_id 引用转录', ok: false, detail: `HTTP ${chat.status}：${body}`, ms: ms4 });
+          }
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          steps.push({ name: 'file_id 引用转录', ok: false, detail: `网络错误：${String(e?.message || e).slice(0, 140)}`, ms: Date.now() - t4 });
+        }
+      } else {
+        const body = (await res.text().catch(() => '')).slice(0, 160);
+        const hint = res.status === 401 ? '鉴权失败' : res.status === 402 ? '余额不足' : res.status === 429 ? '并发上传超限' : res.status === 504 ? '解析超时' : '上传失败';
+        steps.push({ name: 'Files 上传（服务端解析）', ok: false, detail: `HTTP ${res.status}：${hint} ${body}`, ms });
+      }
+    } catch (e: any) {
+      if (e?.name === 'AbortError') throw e;
+      steps.push({ name: 'Files 上传（服务端解析）', ok: false, detail: `网络错误：${String(e?.message || e).slice(0, 140)}`, ms: Date.now() - t3 });
+    }
+  }
+
+  return { ok: steps.every((s) => s.ok), steps };
+}
+
+/** 1 页最小有效 PDF（内容："DeepSeek Files API test item 1"），base64 便于内嵌 */
+const TEST_PDF_B64 =
+  'JVBERi0xLjQKMSAwIG9iaiA8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4gZW5kb2JqCjIgMCBvYmogPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4gZW5kb2JqCjMgMCBvYmogPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4gZW5kb2JqCjQgMCBvYmogPDwgL0xlbmd0aCA4OCA+PiBzdHJlYW0KQlQgL0YxIDEyIFRmIDcyIDcyMCBUZCAoRGVlcFNlZWsgRmlsZXMgQVBJIHRlc3QgaXRlbSAxKSBUaiBFVAplbmRzdHJlYW0gZW5kb2JqCjUgMCBvYmogPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+IGVuZG9iagp4cmVmCjAgNgp0cmFpbGVyIDw8IC9TaXplIDYgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjAKJSVFT0Y=';
+
 // ========== 提取管线 ==========
 
 /** 调用单次 chat/completions 提取一批字段
