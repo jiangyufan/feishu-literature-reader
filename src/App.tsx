@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.24.4';
+const APP_VER = 'v6.24.5';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -449,14 +449,26 @@ export default function App() {
       const urls = await table.getCellAttachmentUrls([job.token as string], attachFieldId, job.recordId);
       if (!urls?.length) throw new Error('获取附件链接失败');
       const blob = await (await fetch(urls[0])).blob();
-      setState({ status: 'parsing', message: '解析 PDF' });
+      setState({ status: 'parsing', message: '解析 PDF…' });
       const buf = await blob.arrayBuffer();
       // v6.23.2：pdf.js 会把传入的 ArrayBuffer 转移给 Worker（detach），
-      // 之后 buf 就废了。这里克隆三份各用各的：parsePdf / OCR 渲染 / 兜底重复下载。
+      // 之后 buf 就废了。这里克隆两份各用各的：parsePdf / OCR 渲染。
       // （v6.23.0~6.23.1 的 "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer" 崩溃根因）
       const parseBuf = buf.slice(0);   // 喂给 parsePdf（会被 detach）
       const mainBuf = buf;             // 喂给 OCR 渲染（内部再做 data.slice(0) 克隆，自身不 detach）
-      const { text, pages, truncated } = await parsePdf(parseBuf, { maxChars: opts.parseLimit || 100000000 });
+      // v6.24.4：解析阶段接入中止信号 + 页级进度 + 卡死超时（pdf.js 挂起不再无提示卡死）
+      const parseState = { msg: '解析 PDF…' };
+      const parseTimer = setInterval(() => {
+        setState({ status: 'parsing', message: `${parseState.msg}（卡住超过 15 秒会自动跳过该页）` });
+      }, 3000);
+      let text: string, pages: number, truncated: boolean;
+      try {
+        ({ text, pages, truncated } = await parsePdf(parseBuf, {
+          maxChars: opts.parseLimit || 100000000,
+          signal: ac.signal,
+          onProgress: (p, total) => { parseState.msg = `解析 PDF：第 ${p}/${total} 页`; },
+        }));
+      } finally { clearInterval(parseTimer); }
       // v6.23.1：文本层为空 → 不再直接拒绝。硅基流动平台自动选中免费 OCR 专用模型，其余平台弹确认
       let workText = text;
       let ocrUsed = false;

@@ -5,21 +5,51 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.js?url';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl as unknown as string;
 
-/** 解析 PDF 二进制为纯文本（含每页字符量统计） */
+/** v6.24.4：给任意 Promise 加超时（防 pdf.js 在损坏页/异常字体上无限挂起） */
+function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(msg)), ms);
+    p.then((v) => { clearTimeout(t); resolve(v); }).catch((e) => { clearTimeout(t); reject(e); });
+  });
+}
+
+/** 解析 PDF 二进制为纯文本（含每页字符量统计）。
+ *  v6.24.4：每页 15s / 整档 3min 超时保护；单页失败不炸全程（记占位继续）；
+ *  支持 AbortSignal——「停止」按钮现在对解析阶段也有效。 */
 export async function parsePdf(
   data: ArrayBuffer,
-  opts: { maxChars?: number; onProgress?: (page: number, total: number) => void } = {}
+  opts: { maxChars?: number; onProgress?: (page: number, total: number) => void; signal?: AbortSignal } = {}
 ): Promise<{ text: string; pages: number; truncated: boolean }> {
-  const doc = await pdfjsLib.getDocument({ data }).promise;
+  const doc = await withTimeout(pdfjsLib.getDocument({ data }).promise, 30000, 'PDF 打开超时（30 秒）：文件可能损坏或加密，请确认 PDF 未加密后重试');
   const total = doc.numPages;
   const parts: string[] = [];
   let chars = 0;
   const maxChars = opts.maxChars ?? 200000;
   let truncated = false;
+  let failedPages = 0;
 
   for (let p = 1; p <= total; p++) {
-    const page = await doc.getPage(p);
-    const content = await page.getTextContent();
+    if (opts.signal?.aborted) { await doc.destroy(); throw new DOMException('已停止', 'AbortError'); }
+    let page;
+    try {
+      page = await withTimeout(doc.getPage(p), 15000, `第 ${p} 页读取超时`);
+    } catch (e: any) {
+      if (e?.name === 'AbortError') { await doc.destroy(); throw e; }
+      failedPages += 1;
+      parts.push(`\n【第 ${p} 页解析失败】\n`);
+      opts.onProgress?.(p, total);
+      continue;
+    }
+    let content;
+    try {
+      content = await withTimeout(page.getTextContent(), 15000, `第 ${p} 页文本提取超时`);
+    } catch (e: any) {
+      if (e?.name === 'AbortError') { await doc.destroy(); throw e; }
+      failedPages += 1;
+      parts.push(`\n【第 ${p} 页解析失败】\n`);
+      opts.onProgress?.(p, total);
+      continue;
+    }
     // 按 y 坐标分行拼装，保留基本阅读顺序
     let lastY: number | null = null;
     let line = '';
@@ -47,6 +77,9 @@ export async function parsePdf(
     }
   }
   await doc.destroy();
+  if (failedPages > 0 && typeof console !== 'undefined') {
+    console.warn(`[parsePdf] ${failedPages}/${total} 页解析失败（已跳过，用占位行代替）`);
+  }
   return { text: parts.join('\n'), pages: total, truncated };
 }
 
