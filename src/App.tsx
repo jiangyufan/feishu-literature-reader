@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.25.0';
+const APP_VER = 'v6.25.1';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -340,19 +340,24 @@ export default function App() {
       .catch((e) => Toast.error({ content: `初始化失败：${String(e)}` }));
     try {
       const saved = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
+      let savedProvider: ProviderId = 'siliconflow';
       if (saved.provider && PROVIDERS[saved.provider as ProviderId]) {
-        setProvider(saved.provider as ProviderId);
+        savedProvider = saved.provider as ProviderId;
+        setProvider(savedProvider);
       }
       if (saved.apiKey) setApiKey(saved.apiKey);
+      // v6.25.1：模型必须随 provider 走——恢复配置时强制校验模型属于该 provider 的列表，
+      // 不属于就直接落回该平台默认模型。此前截图出现过「平台=DeepSeek 官方，模型仍停留
+      // 硅基流动 GLM-5.3-Flash」的错配组合，请求必然 404/400。
       if (saved.model) {
-        // 如果保存的模型当前 provider 没有，则 fallback 到该 provider 第一个
-        const savedProvider = saved.provider as ProviderId || provider;
         if (savedProvider === 'custom') {
           setModel(saved.model);
         } else {
           const list = PROVIDERS[savedProvider].models;
           setModel(list.includes(saved.model) ? saved.model : list[0]);
         }
+      } else {
+        setModel(PROVIDERS[savedProvider].models[0]);
       }
       if (saved.customBaseUrl) setCustomBaseUrl(saved.customBaseUrl);
       if (saved.customModel) setCustomModel(saved.customModel);
@@ -525,6 +530,8 @@ export default function App() {
         const freeAuto = opts.provider === 'siliconflow' && (visionModel.startsWith('PaddlePaddle/') || visionModel === 'deepseek-ai/DeepSeek-OCR');
         if (!freeAuto) {
           trace(`▷ ${job.name}：等待用户确认 OCR（模型 ${visionModel}）`);
+          // v6.25.1：等待确认时主状态必须明确提示（此前停在"解析 PDF…"让人误以为又卡死了）
+          setState({ status: 'parsing', message: `⚠ 等待确认：检测到扫描件，请在上方橙色横幅点击「开始 OCR 转录」或「跳过该记录」` });
           const goOn = await new Promise<boolean>((resolve) => {
             ocrPendingRef.current = { resolve };
             setOcrPrompt({ recordName: job.name, pages: 0, visionModel });
