@@ -1389,6 +1389,67 @@ async function callVisionOnce(
   }
 }
 
+/** v6.29.0：独立图片转录（非 PDF 场景），复用 callVisionOnce 逻辑，文本来自整张图片 */
+export async function transcribeImage(
+  dataUrl: string,
+  cfg: AiConfig,
+  signal?: AbortSignal,
+  cost?: { add: (usage: any) => void }
+): Promise<string> {
+  const provider = PROVIDERS[cfg.provider];
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${cfg.apiKey}`,
+  };
+  if (provider.extraHeaders) Object.assign(headers, provider.extraHeaders);
+  const t0 = Date.now();
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => ctrl.abort(), 120000);
+  try {
+    const res = await fetch(`${provider.baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers,
+      body: JSON.stringify({
+        model: cfg.model,
+        max_tokens: 8192,
+        temperature: 0.1,
+        ...(cfg.provider === 'kimi' ? { reasoning_effort: 'low' } : {}),
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'image_url', image_url: { url: dataUrl } },
+              {
+                type: 'text',
+                text: '请完整转录这张图片中的全部文字内容，保持原有段落顺序；表格按行转录，单元格之间用" | "分隔；无法辨认的字用 ▢ 占位，严禁编造。直接输出转录文本，不要输出任何解释。',
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      trace(`[图片] 转录 HTTP ${res.status}（${((Date.now() - t0) / 1000).toFixed(1)}s）：${body.slice(0, 140)}`);
+      throw new Error(`图片转录失败 ${res.status}: ${body.slice(0, 200)}`);
+    }
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content ?? '';
+    trace(`[图片] 转录完成 ${String(content).trim().length} 字 / ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    cost?.add(data?.usage);
+    return stripThinkTags(String(content).trim());
+  } catch (e: any) {
+    if (e?.name === 'AbortError' && !signal?.aborted) throw new Error('图片转录超时（>120s）');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
  * v6.23：扫描件全文 OCR。
  * 把 PDF 每页渲染为图像 → 视觉模型逐页转录 → 页间用换行拼成"伪全文"。

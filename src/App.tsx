@@ -15,6 +15,8 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality, getPdfPageCount } from './lib/pdf';
 import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, deepseekFileRead, testConnection, createCostTracker, formatCost, isBaseInfoFieldName } from './lib/ai';
 import { trace, setTraceHook } from './lib/trace';
+import { detectDocKind, parseDocx, parseOdt, parseRtf, parseHtmlText, imageToDataUrl } from './lib/docs';
+import { transcribeImage } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -35,7 +37,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.28.1';
+const APP_VER = 'v6.29.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -475,8 +477,60 @@ export default function App() {
       if (!urls?.length) throw new Error('获取附件链接失败');
       const blob = await (await fetch(urls[0])).blob();
       trace(`▷ ${job.name}：附件下载完成 ${((blob.size || 0) / 1024 / 1024).toFixed(2)} MB / ${((Date.now() - dlT0) / 1000).toFixed(1)}s，类型 ${blob.type || '未知'}`);
+      // ===== v6.29.0：非 PDF 附件分流（Word/图片/文本/RTF/ODT） =====
+      const kind = detectDocKind(job.name, blob.type || '');
+      let workTextFromNonPdf = '';
       // ===== 阶段 2：解析 PDF（含整档看门狗，卡死自动转 OCR） =====
-      setState({ status: 'parsing', message: '解析 PDF…' });
+      let skipFastChannel = false;
+      if (kind !== 'pdf') {
+        let handled = false;
+        try {
+          if (kind === 'docx') {
+            setState({ status: 'parsing', message: '解析 Word 文档（.docx）…' });
+            const { text: docxText } = await parseDocx(await blob.arrayBuffer());
+            workTextFromNonPdf = docxText;
+            handled = true;
+          } else if (kind === 'odt') {
+            setState({ status: 'parsing', message: '解析 OpenDocument（.odt）…' });
+            const { text: odtText } = await parseOdt(await blob.arrayBuffer());
+            workTextFromNonPdf = odtText;
+            handled = true;
+          } else if (kind === 'rtf') {
+            setState({ status: 'parsing', message: '解析 RTF 文档…' });
+            workTextFromNonPdf = parseRtf(await blob.text());
+            handled = true;
+          } else if (kind === 'text') {
+            setState({ status: 'parsing', message: '读取文本文件…' });
+            const raw = await blob.text();
+            workTextFromNonPdf = /<html|<!doctype html|<body/i.test(raw.slice(0, 2000)) ? parseHtmlText(raw) : raw;
+            handled = true;
+          } else if (kind === 'image') {
+            // 图片：直接交视觉模型转录（每张图一次调用），或 DeepSeek Files（图片也可上传）
+            setState({ status: 'parsing', message: '图片识别中…' });
+            const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model) || opts.model;
+            const dataUrl = imageToDataUrl(await blob.arrayBuffer(), blob.type || 'image/png');
+            const t = await transcribeImage(dataUrl, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, cost);
+            workTextFromNonPdf = t;
+            handled = true;
+          } else if (kind === 'doc') {
+            throw new Error('旧版 .doc 二进制格式浏览器无法直接解析；请用 Word/WPS 另存为 .docx 后重新上传');
+          } else {
+            throw new Error(`不支持的附件类型：${job.name}（当前支持 PDF/DOCX/ODT/RTF/TXT/MD/HTML/图片）`);
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError') throw err;
+          setState({ status: 'error', message: `[${APP_VER}] ${job.name}：${String(err?.message || err).slice(0, 300)}`, failCount: 1, failedFields: [] });
+          trace(`✗ ${job.name}：非 PDF 附件处理失败：${String(err?.message || err).slice(0, 160)}`);
+          return;
+        }
+        if (handled && workTextFromNonPdf) {
+          trace(`▷ ${job.name}：${kind.toUpperCase()} 文本就绪（${workTextFromNonPdf.length.toLocaleString()} 字符）`);
+        } else {
+          throw new Error(`${job.name}：${kind} 附件解析结果为空`);
+        }
+      }
+      // ===== PDF 主路径继续 =====
+      if (kind === 'pdf') setState({ status: 'parsing', message: '解析 PDF…' });
       const buf = await blob.arrayBuffer();
       // v6.23.2：pdf.js 会把传入的 ArrayBuffer 转移给 Worker（detach），
       // 之后 buf 就废了。这里克隆两份各用各的：parsePdf / OCR 渲染。
@@ -490,6 +544,12 @@ export default function App() {
       }, 3000);
       let text: string, pages: number, truncated: boolean;
       let parseFatal = false; // 看门狗触发/文档打开失败等致命解析错误
+      if (kind !== 'pdf') {
+        // v6.29.0：非 PDF 附件——文本已在上面解析好，跳过 pdf.js
+        text = workTextFromNonPdf;
+        pages = 1;
+        truncated = false;
+      } else {
       try {
         trace(`▷ ${job.name}：开始本地解析 PDF（pdf.js）`);
         // 整档看门狗：pdf.js 在跨域 iframe 的假 Worker 模式下可能整体挂起且不起任何定时器回调，
@@ -522,11 +582,16 @@ export default function App() {
         text = ''; pages = 0; truncated = false;
         trace(`⚠ ${job.name}：本地解析失败：${String(e?.message || e).slice(0, 160)} → 转入 OCR 兜底`);
       } finally { clearInterval(parseTimer); }
+      }
+      if (kind !== 'pdf') skipFastChannel = kind === 'image' || (workTextFromNonPdf || '').trim().length < 3000;
       // v6.26.0：文本层为空 → 不再逐页 OCR 兜底。DeepSeek 官方直接走 Files API（服务端解析，扫描件也吃）；
       // 硅基流动自动选中免费 OCR 模型全自动转录；其余平台仍弹一次确认。
+      // ===== 阶段 3：扫描件/解析失败兜底 =====
       let workText = text;
       let ocrUsed = false;
-      if (parseFatal || workText.trim().length < 50) {
+      if (kind !== 'pdf') {
+        // 非 PDF：文本已就绪，跳过所有 PDF 兜底分支
+      } else if (parseFatal || workText.trim().length < 50) {
         if (!parseFatal) trace(`▷ ${job.name}：文本层仅 ${workText.trim().length} 字符，判定为扫描件/无文本层 PDF`);
         // DeepSeek 官方：PDF 原文件直接上传，服务端解析（原生支持扫描件），跳过逐页 OCR
         if (opts.provider === 'deepseek') {
@@ -590,7 +655,7 @@ export default function App() {
       setTextQuality(quality);
       if (!quality.ok) {
         // v6.23：OCR 转录的文本不做质量拦截（OCR 文本特征与原生文本层不同，可能出现误杀）；仅原生文本层才拦截
-        if (!ocrUsed) {
+        if (!ocrUsed && !skipFastChannel && kind === 'pdf') {
           setState({ status: 'error', message: `PDF 解析文本质量异常，已停止。${quality.reason}` });
           return;
         }
@@ -621,7 +686,7 @@ export default function App() {
       const fastStartedAt = Date.now();
       const fmFast = extractFrontMatter(workText);
       const refBlockFast = extractReferencesBlock(workText);
-      if (workText.trim().length >= 3000 && extractList.length <= 12) {
+      if (!skipFastChannel && workText.trim().length >= 3000 && extractList.length <= 12) {
         trace(`[快速通道] 本地 frontMatter 解析：题目${fmFast.titleCn ? '✓' : '✗'} 英文题${fmFast.titleEn ? '✓' : '✗'} 作者${fmFast.authors ? '✓' : '✗'} 年份${fmFast.year ? '✓' : '✗'} 期刊${fmFast.journal ? '✓' : '✗'} 摘要${fmFast.abstract ? '✓' : '✗'} 关键词${fmFast.keywords ? '✓' : '✗'} References${refBlockFast ? '✓' : '✗'}`);
         const fastFilled: Record<string, string> = {};
         // frontMatter 字段 → 表字段 映射（含中英文题目互译场景：中文题目由英文翻译由 AI 负责，这里只在 frontMatter 已带中文时直接回填）
