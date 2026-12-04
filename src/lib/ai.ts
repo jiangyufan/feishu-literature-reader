@@ -65,6 +65,11 @@ const SILICONFLOW_MODELS = [
   'deepseek-ai/DeepSeek-V4-Pro',
   // V4-Flash 视觉实验版（多模态，也支持文本对话）
   'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp',
+  // v6.23.1：OCR 专用模型（硅基流动标注「免费」，扫描件转录优先用它，费用为零）
+  'PaddlePaddle/PaddleOCR-VL-1.5',
+  'Pro/PaddlePaddle/PaddleOCR-VL-1.5',
+  'deepseek-ai/DeepSeek-OCR',
+  'Pro/deepseek-ai/DeepSeek-OCR',
   'Pro/deepseek-ai/DeepSeek-V3.2',
   'deepseek-ai/DeepSeek-V3.1-Terminus',
   'Pro/deepseek-ai/DeepSeek-V3.1-Terminus',
@@ -73,7 +78,6 @@ const SILICONFLOW_MODELS = [
   'deepseek-ai/DeepSeek-R1-0528-Qwen3-8B',
   'deepseek-ai/DeepSeek-V3',
   'Pro/deepseek-ai/DeepSeek-V3',
-  'deepseek-ai/DeepSeek-OCR',
   // 美团
   'meituan-longcat/LongCat-2.0',
   // 通义千问 Qwen3
@@ -168,7 +172,10 @@ export function modelLabel(m: string): string {
   // 混元翻译模型专长翻译，提醒不适合通用文献提取
   if (m === 'tencent/Hunyuan-MT-7B') return `${m}（翻译专用，不建议做提取）`;
   // OCR 模型专长图像转文本，提醒非文献提取首选
-  if (m === 'deepseek-ai/DeepSeek-OCR') return `${m}（OCR 视觉模型，文本提取请选对话模型）`;
+  if (m === 'deepseek-ai/DeepSeek-OCR') return `${m}（免费·OCR 专用：扫描件自动用它转录）`;
+  if (m === 'Pro/deepseek-ai/DeepSeek-OCR') return `${m}（免费·OCR 专用：扫描件自动用它转录）`;
+  if (m === 'PaddlePaddle/PaddleOCR-VL-1.5') return `${m}（免费·OCR 专用·文档解析精度 94.5%）`;
+  if (m === 'Pro/PaddlePaddle/PaddleOCR-VL-1.5') return `${m}（免费·OCR 专用·文档解析精度 94.5%）`;
   return m;
 }
 
@@ -1227,14 +1234,33 @@ export function parseFieldsJson(raw: string): Record<string, string> {
 // 纯扫描 PDF 无文本层时：pdf.js 把每页渲染成图像 → 视觉模型逐页转录为文本 →
 // 拼回一份"伪全文文本"，再走既有的提取流水线（分段/精读/校验全部复用）。
 
-/** 各平台 OCR 推荐视觉模型（按优先级；用户的 plain 模型不在其中时自动切换到这些） */
+// ========== v6.23 扫描件 OCR 兜底 ==========
+// 纯扫描 PDF 无文本层时：pdf.js 把每页渲染成图像 → 视觉模型逐页转录为文本 →
+// 拼回一份"伪全文文本"，再走既有的提取流水线（分段/精读/校验全部复用）。
+
+/** 各平台 OCR 推荐视觉模型（按优先级；用户的 plain 模型不在其中时自动切换到这些）。
+ *  v6.23.1：专用 OCR 模型（PaddleOCR-VL / DeepSeek-OCR）在硅基流动上免费，
+ *  且是专为文档解析设计的（OmniDocBench 94.5% 精度），转录质量高于通用 VL 模型，故排最前。 */
 const VISION_MODEL_PREFS: Record<ProviderId, string[]> = {
-  siliconflow: ['Qwen/Qwen3-VL-32B-Instruct', 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp', 'Qwen/Qwen3-VL-8B-Instruct'],
+  siliconflow: [
+    'PaddlePaddle/PaddleOCR-VL-1.5',
+    'deepseek-ai/DeepSeek-OCR',
+    'Qwen/Qwen3-VL-32B-Instruct',
+    'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp',
+    'Qwen/Qwen3-VL-8B-Instruct',
+  ],
   kimi: ['moonshot-v1-8k-vision-preview'],
   custom: [],
 };
 
-/** 当前配置下选哪个视觉模型做 OCR；返回 null 表示该平台没有已知视觉模型（提示用户自选） */
+/** 判断指定模型是否为已知的视觉/OCR 模型 */
+export function isVisionModel(model: string): boolean {
+  return Object.values(VISION_MODEL_PREFS).some((prefs) => prefs.includes(model))
+    || /vision|vl|ocr/i.test(model);
+}
+
+/** 当前配置下选哪个视觉模型做 OCR；返回 null 表示该平台没有已知视觉模型（提示用户自选）。
+ *  用户已手动选了视觉/OCR 模型则尊重其选择，否则自动选平台首选免费 OCR 模型。 */
 export function pickVisionModel(cfg: AiConfig, currentModel: string): string | null {
   const prefs = VISION_MODEL_PREFS[cfg.provider] || [];
   if (currentModel && prefs.includes(currentModel)) return currentModel;

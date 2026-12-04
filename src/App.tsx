@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.23.0';
+const APP_VER = 'v6.23.1';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -451,27 +451,31 @@ export default function App() {
       setState({ status: 'parsing', message: '解析 PDF' });
       const buf = await blob.arrayBuffer();
       const { text, pages, truncated } = await parsePdf(buf, { maxChars: opts.parseLimit || 100000000 });
-      // v6.23：文本层为空 → 不再直接拒绝，弹出 OCR 兜底确认（视觉模型逐页转录）
+      // v6.23.1：文本层为空 → 不再直接拒绝。硅基流动平台自动选中免费 OCR 专用模型，其余平台弹确认
       let workText = text;
       let ocrUsed = false;
       if (workText.trim().length < 50) {
         const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model);
         if (!visionModel) {
-          throw new Error('PDF 无文本层（纯扫描件），且当前平台没有已知的视觉模型。请手选一个 Vision 模型后重试。');
+          throw new Error('PDF 无文本层（纯扫描件），且当前平台没有已知的 OCR/视觉模型。请在模型列表中选择一个 OCR 或 Vision 模型后重试。');
         }
-        const goOn = await new Promise<boolean>((resolve) => {
-          ocrPendingRef.current = { resolve };
-          setOcrPrompt({ recordName: job.name, pages: 0, visionModel });
-        });
-        setOcrPrompt(null);
-        ocrPendingRef.current = null;
-        if (!goOn) throw new Error('已按用户选择跳过该扫描件');
-        setState({ status: 'generating', message: 'OCR 兜底：视觉模型逐页转录中…' });
+        // 硅基流动的 OCR 专用模型免费 → 全自动直接转录，不打扰用户；其余平台弹一次确认
+        const freeAuto = opts.provider === 'siliconflow' && (visionModel.startsWith('PaddlePaddle/') || visionModel === 'deepseek-ai/DeepSeek-OCR');
+        if (!freeAuto) {
+          const goOn = await new Promise<boolean>((resolve) => {
+            ocrPendingRef.current = { resolve };
+            setOcrPrompt({ recordName: job.name, pages: 0, visionModel });
+          });
+          setOcrPrompt(null);
+          ocrPendingRef.current = null;
+          if (!goOn) throw new Error('已按用户选择跳过该扫描件');
+        }
+        setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 逐页转录中…` });
         const { text: ocrText, pages: ocrTotal, failPages } = await ocrPdfPages(buf, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, (p, total) => {
-          setState({ status: 'generating', message: `OCR 兜底：视觉模型转录第 ${p}/${total} 页…` });
+          setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 转录第 ${p}/${total} 页…` });
         });
         setState({ status: 'generating', message: `OCR 完成：${ocrTotal} 页（失败 ${failPages}），继续 AI 提取` });
-        if (ocrText.trim().length < 50) throw new Error(`OCR 转录结果为空（${ocrTotal} 页，失败 ${failPages}），可能视觉模型不可用或图像无法解析`);
+        if (ocrText.trim().length < 50) throw new Error(`OCR 转录结果为空（${ocrTotal} 页，失败 ${failPages}），可能 OCR 模型不可用或图像无法解析`);
         workText = ocrText;
         ocrUsed = true;
       }
