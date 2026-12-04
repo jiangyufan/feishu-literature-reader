@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
-import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue } from './lib/ai';
+import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.22.1';
+const APP_VER = 'v6.23.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -311,6 +311,9 @@ export default function App() {
   const [running, setRunning] = useState(false);
   const [recs, setRecs] = useState<RecState[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  // v6.23：扫描件 OCR 兜底——拦截待确认任务（纯扫描 PDF 无文本层时触发）
+  const ocrPendingRef = useRef<{ resolve: (v: boolean) => void } | null>(null);
+  const [ocrPrompt, setOcrPrompt] = useState<{ recordName: string; pages: number; visionModel: string } | null>(null);
 
 
   // 初始化：加载表列表与保存的配置
@@ -448,13 +451,39 @@ export default function App() {
       setState({ status: 'parsing', message: '解析 PDF' });
       const buf = await blob.arrayBuffer();
       const { text, pages, truncated } = await parsePdf(buf, { maxChars: opts.parseLimit || 100000000 });
-      if (text.trim().length < 50) throw new Error('PDF 几乎无文本层（可能是纯扫描件），暂不支持');
-      setParsedChars(text.length);
-      const quality = assessTextQuality(text);
+      // v6.23：文本层为空 → 不再直接拒绝，弹出 OCR 兜底确认（视觉模型逐页转录）
+      let workText = text;
+      let ocrUsed = false;
+      if (workText.trim().length < 50) {
+        const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model);
+        if (!visionModel) {
+          throw new Error('PDF 无文本层（纯扫描件），且当前平台没有已知的视觉模型。请手选一个 Vision 模型后重试。');
+        }
+        const goOn = await new Promise<boolean>((resolve) => {
+          ocrPendingRef.current = { resolve };
+          setOcrPrompt({ recordName: job.name, pages: 0, visionModel });
+        });
+        setOcrPrompt(null);
+        ocrPendingRef.current = null;
+        if (!goOn) throw new Error('已按用户选择跳过该扫描件');
+        setState({ status: 'generating', message: 'OCR 兜底：视觉模型逐页转录中…' });
+        const { text: ocrText, pages: ocrTotal, failPages } = await ocrPdfPages(buf, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, (p, total) => {
+          setState({ status: 'generating', message: `OCR 兜底：视觉模型转录第 ${p}/${total} 页…` });
+        });
+        setState({ status: 'generating', message: `OCR 完成：${ocrTotal} 页（失败 ${failPages}），继续 AI 提取` });
+        if (ocrText.trim().length < 50) throw new Error(`OCR 转录结果为空（${ocrTotal} 页，失败 ${failPages}），可能视觉模型不可用或图像无法解析`);
+        workText = ocrText;
+        ocrUsed = true;
+      }
+      setParsedChars(workText.length);
+      const quality = assessTextQuality(workText);
       setTextQuality(quality);
       if (!quality.ok) {
-        setState({ status: 'error', message: `PDF 解析文本质量异常，已停止。${quality.reason}` });
-        return;
+        // v6.23：OCR 转录的文本不做质量拦截（OCR 文本特征与原生文本层不同，可能出现误杀）；仅原生文本层才拦截
+        if (!ocrUsed) {
+          setState({ status: 'error', message: `PDF 解析文本质量异常，已停止。${quality.reason}` });
+          return;
+        }
       }
       // 本次实际要提取的字段 =（缓存缺失 ∪ 全量）∩（仅补提模式的空字段子集）
       let extractList = partialMissing ?? opts.effectiveFields;
@@ -473,7 +502,7 @@ export default function App() {
         }
         return;
       }
-      setState({ status: 'generating', message: `${partialCached ? `缓存补提缺失 ${extractList.length} 字段 · ` : `本次提取 ${extractList.length} 字段 · `}AI 生成中（${pages} 页 / ${text.length.toLocaleString()} 字符${truncated ? '，已截断' : ''}）` });
+      setState({ status: 'generating', message: `${partialCached ? `缓存补提缺失 ${extractList.length} 字段 · ` : `本次提取 ${extractList.length} 字段 · `}AI 生成中（${pages} 页 / ${workText.length.toLocaleString()} 字符${ocrUsed ? '，OCR 转录' : truncated ? '，已截断' : ''}）` });
       const startedAt = Date.now();
       let segInfo = '';
       const timer = setInterval(() => {
@@ -482,7 +511,7 @@ export default function App() {
       }, 3000);
       let extractResult: ExtractResult;
       try {
-        extractResult = await extractFieldsAuto(text, extractList, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, opts.extractMode, (i, n) => { segInfo = `第 ${i}/${n} 段`; }, opts.concurrency);
+        extractResult = await extractFieldsAuto(workText, extractList, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, opts.extractMode, (i, n) => { segInfo = `第 ${i}/${n} 段`; }, opts.concurrency);
       } finally { clearInterval(timer); }
       const fields = extractResult.fields;
       const referencesText = extractResult.referencesText;
@@ -494,7 +523,7 @@ export default function App() {
         tableBaseInfoForJob = String(((rec.fields as any)['基础信息'] || (rec.fields as any)['文章信息']) ?? '').trim();
       } catch { /* ignore */ }
       // 特殊字段归一化：英文标题没有英文字母（纯中文/中文书名）→ 统一写"无"
-      const frontMatterForJob = extractFrontMatter(text);
+      const frontMatterForJob = extractFrontMatter(workText);
       for (const tf of extractList) {
         const k = Object.keys(fields).find((ok) => ok.trim().toLowerCase() === tf.name.trim().toLowerCase());
         if (k) fields[k] = normalizeSpecialFieldValue(tf.name, typeof fields[k] === 'string' ? fields[k] : String(fields[k] ?? ''));
@@ -532,7 +561,7 @@ export default function App() {
         const recheckMsg = retryRecheck.length ? `${retryRecheck.length} 个待复核` : '';
         setState({ status: 'generating', message: `精读重试中（${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')}：${retryFields.map((f) => f.name).join('、')}），耗时与字段数成正比…` });
         try {
-          const r2 = await extractFieldsAuto(text, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single', undefined, opts.concurrency);
+          const r2 = await extractFieldsAuto(workText, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single', undefined, opts.concurrency);
           const retryReferencesText = r2.referencesText || referencesText || '';
           raws = [...raws, ...r2.raws];
           for (const [k, vRaw] of Object.entries(r2.fields)) {
@@ -836,6 +865,21 @@ export default function App() {
   return (
     <main style={{ padding: 12, fontSize: 13 }}>
       <h4 style={{ margin: '0 0 8px' }}>📚 文献批量阅读器 <span style={{ fontSize: 12, color: '#999', fontWeight: 400 }}>{APP_VER}</span></h4>
+      {ocrPrompt && (
+        <Banner
+          type="warning"
+          closeIcon={null}
+          style={{ margin: '6px 0' }}
+          description={
+            <div>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>📖 检测到纯扫描件 PDF（无文本层）</div>
+              <div style={{ marginBottom: 8 }}>「{ocrPrompt.recordName}」没有可提取的文字层。是否改用视觉模型 <b>{ocrPrompt.visionModel}</b> 逐页"看图转录"？（速度较慢，每页一次调用）</div>
+              <Button size="small" type="primary" theme="solid" onClick={() => ocrPendingRef.current?.resolve(true)}>开始 OCR 转录</Button>{' '}
+              <Button size="small" onClick={() => ocrPendingRef.current?.resolve(false)}>跳过该记录</Button>
+            </div>
+          }
+        />
+      )}
         <Banner
         type="info"
         closeIcon={null}

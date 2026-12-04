@@ -162,7 +162,56 @@ export function semanticSegment(
   return segments;
 }
 
+/** v6.23：扫描件 OCR 支持所需的一页渲染结果 */
+export interface RenderedPage {
+  page: number;
+  dataUrl: string;
+}
+
+/** v6.23：读取 PDF 总页数（不解析文本，轻量） */
+export async function getPdfPageCount(data: ArrayBuffer): Promise<number> {
+  const doc = await pdfjsLib.getDocument({ data }).promise;
+  const n = doc.numPages;
+  await doc.destroy();
+  return n;
+}
+
+/**
+ * v6.23：渲染指定页（1 基索引）为离屏 canvas 上的 JPEG data URL（默认 2.2x 缩放）。
+ * 注意：pdfjs 会 detach 传入的 ArrayBuffer，因此这里先做一份克隆，
+ * 保证调用方持有的 buf 不失效（后续 extractFrontMatter / extractReferencesBlock 还要用）。
+ */
+export async function renderPageImages(
+  data: ArrayBuffer,
+  pageNums: number[],
+  scale = 2.2
+): Promise<RenderedPage[]> {
+  const doc = await pdfjsLib.getDocument({ data: data.slice(0) }).promise;
+  const out: RenderedPage[] = [];
+  try {
+    for (const p of pageNums) {
+      if (p < 1 || p > doc.numPages) continue;
+      const page = await doc.getPage(p);
+      const vp = page.getViewport({ scale });
+      const cv = document.createElement('canvas');
+      cv.width = Math.floor(vp.width);
+      cv.height = Math.floor(vp.height);
+      const ctx = cv.getContext('2d');
+      if (!ctx) throw new Error('浏览器不支持 canvas，无法渲染扫描页');
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      const dataUrl = cv.toDataURL('image/jpeg', 0.82);
+      out.push({ page: p, dataUrl });
+      cv.width = 0;
+      cv.height = 0;
+    }
+  } finally {
+    await doc.destroy();
+  }
+  return out;
+}
+
 /** 文本质量诊断结果 */
+
 export interface TextQuality {
   ok: boolean;          // 质量是否可用
   cjkRatio: number;     // 中文字符占比

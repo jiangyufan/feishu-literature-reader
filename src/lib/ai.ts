@@ -1223,6 +1223,139 @@ export function parseFieldsJson(raw: string): Record<string, string> {
   }
 }
 
+// ========== v6.23 扫描件 OCR 兜底 ==========
+// 纯扫描 PDF 无文本层时：pdf.js 把每页渲染成图像 → 视觉模型逐页转录为文本 →
+// 拼回一份"伪全文文本"，再走既有的提取流水线（分段/精读/校验全部复用）。
+
+/** 各平台 OCR 推荐视觉模型（按优先级；用户的 plain 模型不在其中时自动切换到这些） */
+const VISION_MODEL_PREFS: Record<ProviderId, string[]> = {
+  siliconflow: ['Qwen/Qwen3-VL-32B-Instruct', 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp', 'Qwen/Qwen3-VL-8B-Instruct'],
+  kimi: ['moonshot-v1-8k-vision-preview'],
+  custom: [],
+};
+
+/** 当前配置下选哪个视觉模型做 OCR；返回 null 表示该平台没有已知视觉模型（提示用户自选） */
+export function pickVisionModel(cfg: AiConfig, currentModel: string): string | null {
+  const prefs = VISION_MODEL_PREFS[cfg.provider] || [];
+  if (currentModel && prefs.includes(currentModel)) return currentModel;
+  return prefs[0] || null;
+}
+
+/** 转录一页图像：把页面 JPEG 以 OpenAI 视觉消息格式发给视觉模型，返回该页纯文本 */
+async function callVisionOnce(
+  pageDataUrl: string,
+  hint: string,
+  cfg: AiConfig,
+  signal?: AbortSignal
+): Promise<string> {
+  const provider = PROVIDERS[cfg.provider];
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${cfg.apiKey}`,
+  };
+  if (provider.extraHeaders) Object.assign(headers, provider.extraHeaders);
+  const res = await fetch(`${provider.baseUrl}/chat/completions`, {
+    method: 'POST',
+    signal,
+    headers,
+    body: JSON.stringify({
+      model: cfg.model,
+      max_tokens: 8192,
+      temperature: 0.1,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: pageDataUrl } },
+            {
+              type: 'text',
+              text:
+                `你是专业的文献数字化 OCR 引擎。请逐字转录这张文献页面图像中的全部文字内容，用于后续学术字段提取。\n` +
+                `要求：\n` +
+                `- 严格转录图中出现的文字，必须保持原文的段落顺序和换行结构；\n` +
+                `- 表格按行转录，单元格之间用" | "分隔；\n` +
+                `- 公式可用行内文字近似（如 CO2 浓度、P < 0.05），不要输出 LaTeX 源码；\n` +
+                `- 页眉页脚的期刊名/页码/水印杂讯请跳过，只转录正文主体；\n` +
+                `- 图像模糊或无法辨认的字用 ▢ 占位，严禁猜测补全、严禁自己编造内容；\n` +
+                `- 数学上下标字符（如⁠m²、CO₂）转成普通形式（m2、CO2）。\n` +
+                (hint ? `- 补充提示：${hint}\n` : '') +
+                `直接输出转录文本，不要输出任何解释、前后言或 markdown 代码块标记。`,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    const lower = body.toLowerCase();
+    const out: any = new Error(`OCR 接口错误 ${res.status}: ${body.slice(0, 300)}`);
+    // 复用既有的错误分类：上下文/尺寸超长 → 降分辨率重试；限流 → 长退避
+    out.isContextLength = /context|token|length|too long|maximum|exceed|413|image|size|dimension/i.test(lower);
+    throw out;
+  }
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content ?? '';
+  return stripThinkTags(String(content).trim());
+}
+
+/**
+ * v6.23：扫描件全文 OCR。
+ * 把 PDF 每页渲染为图像 → 视觉模型逐页转录 → 页间用换行拼成"伪全文"。
+ * - concurrency 同时只发 2 路，避免图像请求触发 TPM 限流；
+ * - 页级失败重试 2 次（限流长退避 3/6s）；单页彻底失败输出占位行，不炸全程；
+ * - onProgress(p, total) 驱动 UI 进度。
+ */
+export async function ocrPdfPages(
+  data: ArrayBuffer,
+  cfg: AiConfig,
+  signal?: AbortSignal,
+  onProgress?: (page: number, total: number) => void
+): Promise<{ text: string; pages: number; ocrPages: number; failPages: number }> {
+  const { renderPageImages, getPdfPageCount } = await import('./pdf');
+  const total = await getPdfPageCount(data.slice(0));
+  const results = new Map<number, string>();
+  let failPages = 0;
+  const CONC = 2;
+  let next = 1;
+  const worker = async () => {
+    while (next <= total) {
+      if (signal?.aborted) return;
+      const p = next++;
+      let pageText = '';
+      for (let attempt = 0; attempt <= 2 && !pageText; attempt++) {
+        try {
+          const pages = await renderPageImages(data.slice(0), [p], attempt === 0 ? 2.2 : 1.4);
+          if (!pages.length) break;
+          const t = await callVisionOnce(pages[0].dataUrl, `这是第 ${p}/${total} 页`, cfg, signal);
+          if (t && t.length > 2) pageText = t;
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          if (isRateLimitError(e)) {
+            await new Promise((r) => setTimeout(r, 3000 * Math.pow(2, attempt)));
+          } else if (!e?.isContextLength && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+        }
+      }
+      if (pageText) {
+        results.set(p, pageText);
+      } else {
+        failPages += 1;
+        results.set(p, `\n【第 ${p} 页 OCR 失败】\n`);
+      }
+      onProgress?.(p, total);
+    }
+  };
+  await Promise.all(Array.from({ length: CONC }, worker));
+  const ordered: string[] = [];
+  for (let p = 1; p <= total; p++) ordered.push(results.get(p) || '');
+  const text = ordered.join('\n').replace(/\n{4,}/g, '\n\n\n');
+  return { text, pages: total, ocrPages: total - failPages, failPages };
+}
+
+// ========== 提取管线 ==========
+
 /** 调用单次 chat/completions 提取一批字段
  * @param deep 精读模式：只提一个字段时，要求模型认真通读全文、严格按该字段提示词提取 */
 async function callOnce(
