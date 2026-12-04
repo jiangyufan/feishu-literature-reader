@@ -1387,7 +1387,9 @@ async function callVisionOnce(
 /**
  * v6.23：扫描件全文 OCR。
  * 把 PDF 每页渲染为图像 → 视觉模型逐页转录 → 页间用换行拼成"伪全文"。
- * - concurrency 同时只发 2 路，避免图像请求触发 TPM 限流；
+ * - v6.27.1：并发数可配置（concurrency，默认 2，上限 8）——此前硬编码 2 路导致 13 页扫描件
+ *   要串行 7 轮；每页转录本身要 15~40s，2 路并发是 OCR 慢的主因。用户在「请求并发数」
+ *   选 4/8 时 OCR 同样提速（扫描件转录请求体远小于文本提取请求，TPM 压力低于提取阶段）。
  * - 页级失败重试 2 次（限流长退避 3/6s）；单页彻底失败输出占位行，不炸全程；
  * - onProgress(p, total) 驱动 UI 进度。
  */
@@ -1395,14 +1397,18 @@ export async function ocrPdfPages(
   data: ArrayBuffer,
   cfg: AiConfig,
   signal?: AbortSignal,
-  onProgress?: (page: number, total: number) => void
+  onProgress?: (page: number, total: number) => void,
+  concurrency?: number
 ): Promise<{ text: string; pages: number; ocrPages: number; failPages: number }> {
   const { renderPageImages, getPdfPageCount } = await import('./pdf');
   // v6.23.2：getPdfPageCount 内部做克隆，不会 detach 调用方的 data
   const total = await getPdfPageCount(data);
   const results = new Map<number, string>();
   let failPages = 0;
-  const CONC = 2;
+  // v6.27.1：OCR 并发可调（默认 2 保持保守兼容，上限 8）。
+  // 单路 OCR 页渲染+转录耗时远高于纯文本调用；批量提取用高并发的场景下扫描件同样受益。
+  const CONC = Math.max(1, Math.min(8, concurrency || 2));
+  trace(`[OCR] 开始：${total} 页，并发 ${CONC}，模型 ${cfg.model}`);
   let next = 1;
   const worker = async () => {
     while (next <= total) {
