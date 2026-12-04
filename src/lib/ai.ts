@@ -527,6 +527,9 @@ export function isBaseInfoField(fieldName: string): boolean {
   return n.includes('基础信息') || n.includes('文章信息');
 }
 
+/** v6.24：判断字段名是否为基础信息类（供快速通道判断"唯一缺失字段"用；与 isBaseInfoField 同义，取别名以复用） */
+export const isBaseInfoFieldName = isBaseInfoField;
+
 /** v6.20.7：从文献全文切出 Abstract / 摘要 / ABSTRACT 段落（仅英文/中文摘要，不含多语言版本）。
  *  用于摘要精读/基础信息：直接把原文 Abstract 段落喂给模型，避免它在全文里乱找。
  *  截断：遇到 Keywords、下一节标题、双空行，或出现 Resumen/Palabras clave 等多语言摘要开头即停止。 */

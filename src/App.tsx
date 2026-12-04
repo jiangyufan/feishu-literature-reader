@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
-import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages } from './lib/ai';
+import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, isBaseInfoFieldName } from './lib/ai';
 
 type RecState = {
   recordId: string;
@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.23.2';
+const APP_VER = 'v6.24.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -512,6 +512,94 @@ export default function App() {
         }
         return;
       }
+
+      // ===== v6.24 本地快速通道（零 AI 调用）=====
+      // Kimi 插件秒出（本地 PDF 解析直读）；此前插件每次都调 AI（单字段精读要 8 轮请求，10+ 分钟）。
+      // 现：先用 pdf.js 文本层 + frontMatter/References 结构化解析直接回填确定性字段（题目/作者/年份/期刊/英文题目/摘要/关键词/相关文献/基础信息），
+      // 全部命中 → 零 AI 调用秒出；部分命中 → 只把剩余字段交给 AI 提取。
+      // 置信门槛：文本层 ≥3000 有效字符（OCR 文本也可用，但质量门槛同 native）。
+      const fastStartedAt = Date.now();
+      const fmFast = extractFrontMatter(workText);
+      const refBlockFast = extractReferencesBlock(workText);
+      if (workText.trim().length >= 3000 && extractList.length <= 12) {
+        const fastFilled: Record<string, string> = {};
+        // frontMatter 字段 → 表字段 映射（含中英文题目互译场景：中文题目由英文翻译由 AI 负责，这里只在 frontMatter 已带中文时直接回填）
+        for (const tf of extractList) {
+          const desc = descToText(tf.description).trim();
+          let v = '';
+          if (isTitleField(tf.name) && !isEnglishTitleField(tf.name)) {
+            // 中文题目/普通标题：frontMatter 的 titleCn 优先（已解析的中文名）；纯中文文献 titleCn 即原题
+            v = fmFast.titleCn || '';
+            if (!v && isChineseTitleField(tf.name) && fmFast.titleEn) v = ''; // 中文题目需要翻译 → 交给 AI
+            if (!v && !isChineseTitleField(tf.name) && fmFast.titleEn) v = ''; // 普通标题字段中文语境优先中文标题
+          } else if (isEnglishTitleField(tf.name)) {
+            v = fmFast.titleEn || '无';
+            if (!fmFast.titleEn && !fmFast.titleCn) v = ''; // 连中文标题都解析不出 → 文本层太差，交 AI
+          } else if (isAuthorField(tf.name)) {
+            v = fmFast.authors || '';
+          } else if (isYearField(tf.name)) {
+            v = fmFast.year || '';
+          } else if (isJournalField(tf.name)) {
+            v = fmFast.journal || (refBlockFast ? '' : '无'); // 期刊找不到且无 References → 可能是专著，仍交 AI 确认
+            if (!fmFast.journal) v = '';
+          } else if (isAbstractField(tf.name) && fmFast.abstract && !looksLikeFabrication(fmFast.abstract)) {
+            v = fmFast.abstract.slice(0, 600);
+          } else if (isKeywordField(tf.name) && fmFast.keywords) {
+            v = fmFast.keywords.slice(0, 300);
+          } else if (isRelatedWorkField(tf.name) && refBlockFast && refBlockFast.length >= 20) {
+            const lines = refBlockFast.split(/\r?\n/).map((x) => x.trim()).filter((x) => x.length >= 15);
+            if (lines.length >= 1) {
+              let pick = '';
+              for (const item of lines) {
+                const next = pick ? pick + '\n' + item : item;
+                if (next.length > 1000) break;
+                pick = next;
+                if (pick.split(/\r?\n/).length >= 3) break;
+              }
+              v = pick;
+            }
+          } else if (isBaseInfoFieldName(tf.name)) {
+            const parts: string[] = [];
+            if (fmFast.titleCn) parts.push(`《${fmFast.titleCn}》`);
+            if (fmFast.titleEn) parts.push(fmFast.titleEn);
+            if (fmFast.authors) parts.push(`${fmFast.authors} 著`);
+            if (fmFast.journal) parts.push(`发表于 ${fmFast.journal}`);
+            if (fmFast.year) parts.push(`${fmFast.year} 年`);
+            if (fmFast.doi) parts.push(`DOI: ${fmFast.doi}`);
+            if (fmFast.abstract) parts.push(`摘要：${fmFast.abstract.slice(0, 500)}`);
+            if (fmFast.keywords) parts.push(`关键词：${fmFast.keywords}`);
+            if (parts.length >= 3) v = parts.filter(Boolean).join('，');
+          }
+          if (v) {
+            v = stripFieldNamePrefix(tf.name, stripThinkTags(v)).trim();
+            // 快速通道结果也必须过有效性校验（宁缺勿滥，不合格就留给 AI）
+            if (v && isFieldValueValid(tf.name, v, desc, { baseInfo: '', referencesText: refBlockFast || '' })) {
+              fastFilled[tf.name] = v;
+            }
+          }
+        }
+        const fastKeys = Object.keys(fastFilled);
+        if (fastKeys.length) {
+          // 快速通道结果写入主 fields 集合并缓存（guardVer 直接信任：本地解析不涉及 AI 编造）
+          setCache(key, fastFilled);
+          // 把已填好的字段从 extractList 中剔除，仅让 AI 提剩余
+          const fastSet = new Set(fastKeys);
+          extractList = extractList.filter((f) => !fastSet.has(f.name));
+          if (!extractList.length) {
+            const fastElapsed = Math.round((Date.now() - fastStartedAt) / 1000);
+            if (opts.write) {
+              const w = await writeFields(table, job, fastFilled, opts.effectiveFields, opts.onlyEmpty, true, refBlockFast || '', opts.foreignSnippets);
+              setState({ status: 'done', message: `[${APP_VER}] 本地解析秒出 ${w.successCount}/${opts.effectiveFields.length} 字段（零 AI 调用·${fastElapsed} 秒）${w.emptyCount ? `，AI未给 ${w.emptyCount}` : ''}${w.failCount ? `，失败 ${w.failCount}` : ''}`, successCount: w.successCount, failCount: w.failCount });
+            } else {
+              setState({ status: 'done', message: `[${APP_VER}] 本地解析完成（${fastKeys.length} 字段·零 AI·${fastElapsed} 秒）`, successCount: fastKeys.length });
+            }
+            return;
+          }
+          setState({ status: 'generating', message: `本地解析已填 ${fastKeys.length} 字段（题目/作者/年份等），剩余 ${extractList.length} 字段交给 AI…` });
+        }
+      }
+      // ===== 快速通道结束 =====
+
       setState({ status: 'generating', message: `${partialCached ? `缓存补提缺失 ${extractList.length} 字段 · ` : `本次提取 ${extractList.length} 字段 · `}AI 生成中（${pages} 页 / ${workText.length.toLocaleString()} 字符${ocrUsed ? '，OCR 转录' : truncated ? '，已截断' : ''}）` });
       const startedAt = Date.now();
       let segInfo = '';
