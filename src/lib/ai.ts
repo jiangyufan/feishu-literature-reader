@@ -1497,11 +1497,13 @@ async function deepseekUploadFile(
   }
 }
 
-/** 通过 chat/completions 引用 file_id，让模型输出 PDF 全文转录（一次调用替代逐页 OCR） */
+/** 通过 chat/completions 引用 file_id，让模型输出 PDF 全文转录（一次调用替代逐页 OCR）
+ * @param usageCollector 可选的 usage 收集器（v6.26.5 花费统计用） */
 async function deepseekTranscribeFile(
   fileId: string,
   cfg: AiConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  usageCollector?: { add: (usage: any) => void }
 ): Promise<string> {
   const t0 = Date.now();
   const ctrl = new AbortController();
@@ -1561,6 +1563,7 @@ async function deepseekTranscribeFile(
       throw new Error(`Files API 转录结果过短（${content.length} 字符，思考消耗 ${reasoningTokens ?? '?'} tokens，finish=${data?.choices?.[0]?.finish_reason}）`);
     }
     trace(`[Files] 全文转录完成：${content.length.toLocaleString()} 字符 / ${sec}s（替代逐页 OCR）`);
+    usageCollector?.add(data?.usage);
     return stripThinkTags(content);
   } catch (e: any) {
     if (e?.name === 'AbortError' && !signal?.aborted) {
@@ -1581,12 +1584,15 @@ async function deepseekTranscribeFile(
 export async function deepseekFileRead(
   data: ArrayBuffer,
   cfg: AiConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  cost?: { add: (usage: any) => void; addPages: (pages: number) => void }
 ): Promise<{ text: string; pages: number }> {
   trace('[Files] 走 DeepSeek 官方文件解析：上传后由服务端解析（含扫描件 OCR），跳过逐页转录');
   const fileId = await deepseekUploadFile(data, cfg, signal);
-  const text = await deepseekTranscribeFile(fileId, cfg, signal);
+  const text = await deepseekTranscribeFile(fileId, cfg, signal, cost);
   const pages = (text.match(/【第 \d+ 页】/g) || []).length;
+  // 费用统计：Files 解析按页计费（$0.225/千页），转录对话 token 由 cost.add 收集（transcribe 内部上报 usage）
+  cost?.addPages(pages || 1);
   return { text: text.replace(/\n{4,}/g, '\n\n\n'), pages };
 }
 
@@ -1692,6 +1698,71 @@ export async function testConnection(
 /** 1 页最小有效 PDF（内容："DeepSeek Files API test item 1"），base64 便于内嵌 */
 const TEST_PDF_B64 =
   'JVBERi0xLjQKMSAwIG9iaiA8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4gZW5kb2JqCjIgMCBvYmogPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4gZW5kb2JqCjMgMCBvYmogPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4gZW5kb2JqCjQgMCBvYmogPDwgL0xlbmd0aCA4OCA+PiBzdHJlYW0KQlQgL0YxIDEyIFRmIDcyIDcyMCBUZCAoRGVlcFNlZWsgRmlsZXMgQVBJIHRlc3QgaXRlbSAxKSBUaiBFVAplbmRzdHJlYW0gZW5kb2JqCjUgMCBvYmogPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+IGVuZG9iagp4cmVmCjAgNgp0cmFpbGVyIDw8IC9TaXplIDYgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjAKJSVFT0Y=';
+
+// ========== v6.26.5：每篇花费统计 ==========
+// 价格表（人民币 元 / 百万 token，2026-12-04 官方页核对；Files 解析费按页计）
+const PRICING: Record<string, { input: number; output: number }> = {
+  // DeepSeek 官方（¥/M tokens）：deepseek-flash 输入 2 元（缓存未命中）/输出 8 元档按官方定价页折算
+  'deepseek-flash': { input: 2, output: 8 },
+  'deepseek-v4-pro': { input: 20, output: 80 },
+  // 硅基流动（¥/M tokens）
+  'deepseek-ai/DeepSeek-V4-Flash': { input: 1, output: 4 },
+  'deepseek-ai/DeepSeek-V4.1-Flash': { input: 2, output: 8 },
+  'deepseek-ai/DeepSeek-V3.2': { input: 2, output: 8 },
+  'zai-org/GLM-5.3-Flash': { input: 1, output: 4 },
+  'moonshotai/Kimi-K2.7-Code': { input: 4, output: 16 },
+  // Kimi 官方（¥/M tokens）：K3.1 Pro 输入 13 / 输出 68
+  'kimi-k3.1-pro': { input: 13, output: 68 },
+  'kimi-k3.1-pro-highspeed': { input: 26, output: 136 },
+  'kimi-k3': { input: 20, output: 100 },
+};
+
+/** 单页解析费：DeepSeek Files 解析 $0.225/1000 页，按汇率 7.2 折算 ≈ ¥0.162/千页 */
+const FILE_PARSE_YUAN_PER_PAGE = 0.225 * 7.2 / 1000;
+
+/** 一次任务（一篇文献）的费用累计器 */
+export interface CostUsage {
+  inputTokens: number;
+  outputTokens: number;
+  filesPages: number;
+  /** 按价格表估算的费用（人民币元）；未知模型返回 null */
+  yuan: number | null;
+}
+
+export function createCostTracker(): {
+  add: (usage: any) => void;
+  addPages: (pages: number) => void;
+  total: (cfg: AiConfig) => CostUsage;
+} {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let filesPages = 0;
+  return {
+    add(usage: any) {
+      if (!usage) return;
+      inputTokens += Number(usage.prompt_tokens ?? 0) || 0;
+      outputTokens += Number(usage.completion_tokens ?? 0) || 0;
+    },
+    addPages(pages: number) { filesPages += pages; },
+    total(cfg: AiConfig): CostUsage {
+      const price = PRICING[cfg.model];
+      const yuan = price
+        ? (inputTokens / 1e6) * price.input + (outputTokens / 1e6) * price.output + filesPages * FILE_PARSE_YUAN_PER_PAGE
+        : null;
+      return { inputTokens, outputTokens, filesPages, yuan };
+    },
+  };
+}
+
+/** 生成费用摘要文本（用于状态行与日志） */
+export function formatCost(cost: CostUsage): string {
+  const tok = `tokens 输入 ${cost.inputTokens.toLocaleString()} / 输出 ${cost.outputTokens.toLocaleString()}`;
+  const filesPart = cost.filesPages > 0 ? `，Files 解析 ${cost.filesPages} 页` : '';
+  const pricePart = cost.yuan != null
+    ? `，估算 ¥${cost.yuan.toFixed(4)}`
+    : '，费用请见平台用量页（模型单价未收录）';
+  return `${tok}${filesPart}${pricePart}`;
+}
 
 // ========== 提取管线 ==========
 
@@ -1883,7 +1954,8 @@ export async function extractFields(
   cfg: AiConfig,
   signal?: AbortSignal,
   mode: ExtractMode = 'chunk',
-  concurrency?: number
+  concurrency?: number,
+  cost?: { add: (usage: any) => void }
 ): Promise<ExtractResult & { usage: any }> {
   const CHUNK = mode === 'all' ? fields.length : mode === 'single' ? 1 : 5;
   const deep = mode === 'single';
@@ -1910,6 +1982,7 @@ export async function extractFields(
       for (let attempt = 0; attempt <= 2; attempt++) {
         try {
           const r = await callOnce(useText, chunk, cfg, signal, deep);
+          cost?.add(r.usage);
           // v6.22：结果全空也视为需要降级重试（模型可能因文本太长而放弃）
           const gotAny = Object.values(r.fields).some((v) => {
             const sv = v == null ? '' : typeof v === 'string' ? v : String(v);
@@ -1980,7 +2053,8 @@ export async function extractFieldsAuto(
   signal?: AbortSignal,
   mode: ExtractMode = 'chunk',
   onProgress?: (segIndex: number, segTotal: number) => void,
-  concurrency?: number
+  concurrency?: number,
+  cost?: { add: (usage: any) => void }
 ): Promise<ExtractResult> {
   // v6.22：单段可容纳的阈值（低于此值直接整篇喂给模型，不做切分）
   const SINGLE_PASS_LIMIT = 80000;
@@ -1988,7 +2062,7 @@ export async function extractFieldsAuto(
   const referencesText = extractReferencesBlock(text);
 
   if (text.length <= SINGLE_PASS_LIMIT) {
-    const r = await extractFields(text, fields, cfg, signal, mode, concurrency);
+    const r = await extractFields(text, fields, cfg, signal, mode, concurrency, cost);
     return { fields: r.fields, raws: r.raws, referencesText };
   }
 
@@ -2017,7 +2091,7 @@ export async function extractFieldsAuto(
     if (!missing.length) break;
 
     trace(`[提取] 第 ${si + 1}/${segs.length} 段（${segs[si].pageStart}-${segs[si].pageEnd} 页）：提取 ${missing.length} 个缺失字段`);
-    const r = await extractFields(segs[si].segment, missing, cfg, signal, mode, concurrency);
+    const r = await extractFields(segs[si].segment, missing, cfg, signal, mode, concurrency, cost);
     Object.assign(merged, r.fields);
     raws.push(...r.raws.map((s) => `【第 ${si + 1}/${segs.length} 段，第 ${segs[si].pageStart}-${segs[si].pageEnd} 页】\n${s}`));
   }

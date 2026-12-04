@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality, getPdfPageCount } from './lib/pdf';
-import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, deepseekFileRead, testConnection, isBaseInfoFieldName } from './lib/ai';
+import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, deepseekFileRead, testConnection, createCostTracker, formatCost, isBaseInfoFieldName } from './lib/ai';
 import { trace, setTraceHook } from './lib/trace';
 
 type RecState = {
@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.26.4';
+const APP_VER = 'v6.26.5';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -429,6 +429,8 @@ export default function App() {
     const setState = (patch: Partial<RecState>) =>
       setRecs((prev) => prev.map((r) => (r.recordId === job.recordId ? { ...r, ...patch } : r)));
     const key = cacheKey(job.recordId, job.token);
+    // v6.26.5：本篇费用累计器（下载→解析→Files/OCR→提取→精读重试 全部计入）
+    const cost = createCostTracker();
     trace(`▶ ${job.name}：开始处理（${opts.write ? '批量提取' : '后台预提取'}，模型 ${opts.model}）`);
     // 1) 缓存命中 → 完整命中秒出；部分命中（如旧版快速模式只缓存了核心字段）→ 只补提缺失字段
     let partialCached: Record<string, string> | null = null;
@@ -530,7 +532,7 @@ export default function App() {
         if (opts.provider === 'deepseek') {
           setState({ status: 'generating', message: 'DeepSeek 文件解析：上传 PDF 由服务端直读（扫描件可用）…' });
           try {
-            const { text: dsText, pages: dsPages } = await deepseekFileRead(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal);
+            const { text: dsText, pages: dsPages } = await deepseekFileRead(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, cost);
             if (dsText.trim().length < 50) throw new Error('Files API 转录结果为空');
             workText = dsText;
             ocrUsed = true;
@@ -709,7 +711,7 @@ export default function App() {
       }, 3000);
       let extractResult: ExtractResult;
       try {
-        extractResult = await extractFieldsAuto(workText, extractList, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, opts.extractMode, (i, n) => { segInfo = `第 ${i}/${n} 段`; }, opts.concurrency);
+        extractResult = await extractFieldsAuto(workText, extractList, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, opts.extractMode, (i, n) => { segInfo = `第 ${i}/${n} 段`; }, opts.concurrency, cost);
       } finally { clearInterval(timer); }
       const fields = extractResult.fields;
       const referencesText = extractResult.referencesText;
@@ -761,7 +763,7 @@ export default function App() {
         setState({ status: 'generating', message: `精读重试中（${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')}：${retryFields.map((f) => f.name).join('、')}），耗时与字段数成正比…` });
         trace(`[精读] 触发复核：${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')} → ${retryFields.map((f) => f.name).join('、')}`);
         try {
-          const r2 = await extractFieldsAuto(workText, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single', undefined, opts.concurrency);
+          const r2 = await extractFieldsAuto(workText, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single', undefined, opts.concurrency, cost);
           const retryReferencesText = r2.referencesText || referencesText || '';
           raws = [...raws, ...r2.raws];
           for (const [k, vRaw] of Object.entries(r2.fields)) {
@@ -896,6 +898,10 @@ export default function App() {
       }
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
       const elapsedStr = elapsed >= 60 ? `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒` : `${elapsed} 秒`;
+      // v6.26.5：本篇费用汇总（tokens 按单价表折算，Files 解析按页计）
+      const costTotal = cost.total({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model });
+      const costStr = formatCost(costTotal);
+      trace(`[费用] ${job.name}：${costStr}`);
       setAiReturnPreview(
         (raws.length ? `===== AI 原始返回 =====\n${raws.join('\n\n')}\n\n` : '') +
         '===== 解析后的字段值 =====\n' +
@@ -914,9 +920,9 @@ export default function App() {
         if (w.failCount) parts.push(`失败 ${w.failCount}：${w.failedFields.join('、')}`);
         if (w.clearedCount) parts.push(`清理旧垃圾 ${w.clearedCount}`);
         trace(`[写表] ${job.name}：${parts.join('，')}`);
-        setState({ status: 'done', message: `[${APP_VER}] ${parts.join('，')}，耗时 ${elapsedStr}`, successCount: w.successCount, failCount: w.failCount });
+        setState({ status: 'done', message: `[${APP_VER}] ${parts.join('，')}，耗时 ${elapsedStr}，本篇花费：${costStr}`, successCount: w.successCount, failCount: w.failCount });
       } else {
-        setState({ status: 'done', message: `已缓存 · 共 ${Object.keys(mergedFields).length} 字段（本次新提 ${Object.keys(fields).length}），耗时 ${elapsedStr}`, successCount: Object.keys(mergedFields).length });
+        setState({ status: 'done', message: `已缓存 · 共 ${Object.keys(mergedFields).length} 字段（本次新提 ${Object.keys(fields).length}），耗时 ${elapsedStr}，本篇花费：${costStr}`, successCount: Object.keys(mergedFields).length });
       }
     } catch (e: any) {
       if (e?.name === 'AbortError') { setState({ status: 'error', message: '已停止' }); return; }
