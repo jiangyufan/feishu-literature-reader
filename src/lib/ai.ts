@@ -36,30 +36,35 @@ export interface AiConfig {
 
 // 硅基流动可用对话/文本模型（按 2026-09-22 实测速度排序：14.7万字符单批提取
 // DeepSeek-V4-Flash 10.7s ≪ GLM-5.2 76s ≪ Kimi-K2.7-Code 176s ≪ Qwen3.5-122B 247s）
+// 注：本插件只需要「对话/文本」模型。平台上的视频生成（如 MiniMax-H3）与
+// 图像生成（如 MOSS-Image）模型即使能选，也无法用于文献内容提取，故不收录。
 const SILICONFLOW_MODELS = [
   // 实测最快·推荐（排第一=默认选中）
   'deepseek-ai/DeepSeek-V4-Flash',
+  // V4.1 升级版：原生支持图像+文本，推理/编程/智能体能力更强、耗时更短
+  'deepseek-ai/DeepSeek-V4.1-Flash',
   'deepseek-ai/DeepSeek-V3.2',
-  'zai-org/GLM-5.2',
+  // GLM-5.3-Flash：320B MoE、1M 上下文，快版旗舰
+  'zai-org/GLM-5.3-Flash',
   // Kimi 系（实测较慢：14.7万字符单批约 3 分钟）
   'moonshotai/Kimi-K2.7-Code',
   'Pro/moonshotai/Kimi-K2.6',
-  // 腾讯混元
+  // 腾讯混元（Hy4-preview 平台将于 2026-12-07 下线，保留至下线前可用）
   'tencent/Hy4-preview',
-  'tencent/Hunyuan-A13B-Instruct',
   'tencent/Hunyuan-MT-7B',
   // 智谱 GLM-5
   'zai-org/GLM-5.3',
-  'zai-org/GLM-5.1',
-  'Pro/zai-org/GLM-5.1',
-  // 智谱 GLM-4.5 / GLM-4
-  'zai-org/GLM-4.5V',
+  'zai-org/GLM-5.2',
+  // 智谱 GLM-4.5 / GLM-4（GLM-4.5V 平台 2026-11-16 已下线，已移除）
   'zai-org/GLM-4.5-Air',
   'THUDM/GLM-4-32B-0414',
   'THUDM/GLM-Z1-9B-0414',
   'THUDM/GLM-4-9B-0414',
   // DeepSeek
+  // V4-Pro 平台已升级为 0813 版本，请求仍指向原 ID
   'deepseek-ai/DeepSeek-V4-Pro',
+  // V4-Flash 视觉实验版（多模态，也支持文本对话）
+  'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp',
   'Pro/deepseek-ai/DeepSeek-V3.2',
   'deepseek-ai/DeepSeek-V3.1-Terminus',
   'Pro/deepseek-ai/DeepSeek-V3.1-Terminus',
@@ -73,9 +78,9 @@ const SILICONFLOW_MODELS = [
   'meituan-longcat/LongCat-2.0',
   // 通义千问 Qwen3
   'Qwen/Qwen3.8-27B',
+  'Qwen/Qwen3.8-2.4T-A95B',
   'Qwen/Qwen3.6-35B-A3B',
   'Qwen/Qwen3.6-27B',
-  'Qwen/Qwen3.5-122B-A10B',
   'Qwen/Qwen3.5-35B-A3B',
   'Qwen/Qwen3.5-27B',
   'Qwen/Qwen3.5-9B',
@@ -83,7 +88,6 @@ const SILICONFLOW_MODELS = [
   'Qwen/Qwen3-32B',
   'Qwen/Qwen3-14B',
   'Qwen/Qwen3-8B',
-  'Qwen/Qwen3-Coder-30B-A3B-Instruct',
   'Qwen/Qwen3-30B-A3B-Instruct-2507',
   // 通义千问 Qwen3-VL（多模态，也支持文本对话）
   'Qwen/Qwen3-VL-32B-Instruct',
@@ -91,7 +95,6 @@ const SILICONFLOW_MODELS = [
   'Qwen/Qwen3-VL-8B-Instruct',
   'Qwen/Qwen3-VL-8B-Thinking',
   'Qwen/Qwen3-VL-30B-A3B-Instruct',
-  'Qwen/Qwen3-VL-30B-A3B-Thinking',
   // 通义千问 Qwen3-Omni（全模态，也支持文本对话）
   'Qwen/Qwen3-Omni-30B-A3B-Instruct',
   'Qwen/Qwen3-Omni-30B-A3B-Thinking',
@@ -102,15 +105,12 @@ const SILICONFLOW_MODELS = [
   'Qwen/Qwen2.5-14B-Instruct',
   'Qwen/Qwen2.5-7B-Instruct',
   'Pro/Qwen/Qwen2.5-7B-Instruct',
-  // 阶跃星辰
-  'stepfun-ai/Step-3.5-Flash',
   // 字节
   'ByteDance-Seed/Seed-OSS-36B-Instruct',
-  // 星火/电信
-  'XingChenAGI/Xing4.0-29B',
+  // 天翼 AI 新版：285B MoE、1M 上下文，代码与长程 Agent 场景
+  'XingChenAGI/Xing4.1-Preview',
   // 蚂蚁百灵
   'inclusionAI/Ling-flash-2.0',
-  'inclusionAI/Ling-mini-2.0',
 ];
 
 // Kimi 官方可用模型（用户 Key 实测有权限的）
@@ -153,6 +153,16 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
 export function modelLabel(m: string): string {
   if (!m) return m;
   if (m === 'deepseek-ai/DeepSeek-V4-Flash') return `${m}（实测最快·推荐）`;
+  // V4.1-Flash：能力更强（图像+文本、推理/编程/智能体），输出更短更快，适合复杂字段提取
+  if (m === 'deepseek-ai/DeepSeek-V4.1-Flash') return `${m}（V4.1 升级·强推理更快·推荐）`;
+  // GLM-5.3-Flash：快版旗舰，1M 上下文，适合超长文献
+  if (m === 'zai-org/GLM-5.3-Flash') return `${m}（1M 上下文·长文献推荐）`;
+  // GLM-5.3 / GLM-5.2：旗舰全能，质量优先
+  if (m === 'zai-org/GLM-5.3' || m === 'zai-org/GLM-5.2') return `${m}（旗舰全能·质量优先）`;
+  // Xing4.1-Preview：国产算力训练，代码与长程 Agent 场景
+  if (m === 'XingChenAGI/Xing4.1-Preview') return `${m}（国产算力·长程任务）`;
+  // Hy4-preview：平台公告 2026-12-07 下线，明确提示避免误选
+  if (m === 'tencent/Hy4-preview') return `${m}（⚠️ 平台公告 12-07 下线，请尽快切换）`;
   // 所有 Kimi K2/K3 系模型实测解码慢（单批 14.7万字符约 3 分钟），一律标注
   if (/kimi/i.test(m)) return `${m}（实测慢·约 3 分钟/批，建议用硅基流动 + DeepSeek-V4-Flash）`;
   // 混元翻译模型专长翻译，提醒不适合通用文献提取
