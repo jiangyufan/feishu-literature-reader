@@ -1265,7 +1265,9 @@ const VISION_MODEL_PREFS: Record<ProviderId, string[]> = {
     'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp',
     'Qwen/Qwen3-VL-8B-Instruct',
   ],
-  kimi: ['moonshot-v1-8k-vision-preview'],
+  // v6.24.3：K3.1 Pro 系原生支持视觉理解（官方平台确认），直接用用户已选的模型看图转录，
+  // 弃用旧的 moonshot-v1-8k-vision-preview（老预览版，慢且可能已下线）
+  kimi: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed'],
   custom: [],
 };
 
