@@ -34,7 +34,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.24.3';
+const APP_VER = 'v6.24.4';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -1090,6 +1090,9 @@ export default function App() {
         </Form.Slot>
         {provider === 'kimi' && (
           <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连（v6.3 修复）。但注意：Kimi 的 /v1/files 上传与读取接口因 CORS 无法在前端直连，本插件仍用浏览器解析 + 模型提取；且 Kimi 模型解码慢（实测约 3 分钟/批），追求速度建议切换到「硅基流动 + DeepSeek-V4-Flash」。" />
+        )}
+        {provider === 'deepseek' && (
+          <Banner type="info" closeIcon={null} description="DeepSeek 官方接口浏览器可直连（v6.24.3 实测 CORS 放行）。deepseek-flash 原生多模态：文字版 PDF 走本地解析→对话提取；扫描件自动用同款模型看图转录（原生视觉，免装 OCR 单独模型）。价格参考：deepseek-flash 约每百万 token 输入 $0.15~0.30，峰值时段（工作日 9-18 点北京时间）为 2 倍。" />
         )}
         <Form.Slot label="提取模式">
           <Select

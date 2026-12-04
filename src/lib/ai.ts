@@ -26,7 +26,7 @@ export interface ProviderConfig {
   models: string[];
 }
 
-export type ProviderId = 'siliconflow' | 'kimi' | 'custom';
+export type ProviderId = 'siliconflow' | 'kimi' | 'deepseek' | 'custom';
 
 export interface AiConfig {
   provider: ProviderId;
@@ -117,6 +117,16 @@ const SILICONFLOW_MODELS = [
   'inclusionAI/Ling-flash-2.0',
 ];
 
+// DeepSeek 官方可用模型（2026-12-04 按官方更新日志核对）
+// 官方将 deepseek-v4-flash / v4-flash-vision-exp 旧名暂时路由到 V4.1 Flash，
+// 新代码统一使用官方推荐名 deepseek-flash；另有旗舰 deepseek-v4-pro
+const DEEPSEEK_MODELS = [
+  // 当前默认（原生多模态：文本+图片，1M 上下文，价格最低）
+  'deepseek-flash',
+  // 旗舰：最难推理/长程编程场景
+  'deepseek-v4-pro',
+];
+
 // Kimi 官方可用模型（用户 Key 实测有权限的）
 // 2026-12-04 按官方定价页核对：K3.1 Pro 为当前旗舰（1M 上下文、原生视觉理解、比上代 K3 便宜 35%）。
 // ⚠️ 官方公告：K2 系列将于 12 月底全线下线，保留在列表中仅为提示存量用户迁移。
@@ -149,6 +159,14 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
     // 浏览器会拦截整个请求（之前"CORS 不通过"的根因就是这个头）。
     browserDirect: true,
     models: KIMI_MODELS,
+  },
+  deepseek: {
+    label: 'DeepSeek 官方',
+    baseUrl: 'https://api.deepseek.com/v1',
+    apiKeyPlaceholder: 'sk-xxxxxxxx（DeepSeek 官方 API key）',
+    // 2026-12-04 实测：CORS 预检放行（allow-origin 回显请求 origin），浏览器可直连
+    browserDirect: true,
+    models: DEEPSEEK_MODELS,
   },
   custom: {
     label: '自定义 OpenAI 兼容接口',
@@ -1268,6 +1286,8 @@ const VISION_MODEL_PREFS: Record<ProviderId, string[]> = {
   // v6.24.3：K3.1 Pro 系原生支持视觉理解（官方平台确认），直接用用户已选的模型看图转录，
   // 弃用旧的 moonshot-v1-8k-vision-preview（老预览版，慢且可能已下线）
   kimi: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed'],
+  // v6.24.3：deepseek-flash 原生多模态，直接用本体看图转录
+  deepseek: ['deepseek-flash'],
   custom: [],
 };
 
