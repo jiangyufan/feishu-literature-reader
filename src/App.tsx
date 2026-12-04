@@ -283,6 +283,8 @@ export default function App() {
   const [attachFieldId, setAttachFieldId] = useState<string>();
   const [attachFields, setAttachFields] = useState<{ label: string; value: string }[]>([]);
   const [targetFields, setTargetFields] = useState<TargetField[]>([]);
+  // v6.30.0：用户勾选要提取的字段；null = 全部（默认）。空集视为全部。
+  const [selectedFieldIds, setSelectedFieldIds] = useState<Set<string> | null>(null);
   const [provider, setProvider] = useState<ProviderId>('siliconflow');
   const [apiKey, setApiKey] = useState('');
   const [model, setModel] = useState(PROVIDERS.siliconflow.models[0]);
@@ -1018,7 +1020,7 @@ export default function App() {
       if (!customModel.trim()) { Toast.warning({ content: '请填写自定义模型名' }); return; }
       PROVIDERS.custom.baseUrl = customBaseUrl.trim();
     }
-    const effectiveFields = targetFields;
+    const effectiveFields = (selectedFieldIds && selectedFieldIds.size) ? targetFields.filter((f) => selectedFieldIds.has(f.fieldId)) : targetFields;
     if (!effectiveFields.length) { Toast.warning({ content: '当前表没有可提取的文本字段（请先建好带提示词的文本字段）' }); return; }
     // 强制重新提取 = 忽略缓存 + 覆盖已有内容（否则“仅填充空字段”会拦住写入，让人误以为没重新提取）
     const effOnlyEmpty = onlyEmpty && !forceRefresh;
@@ -1106,7 +1108,7 @@ export default function App() {
     } finally {
       setRunning(false);
     }
-  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, concurrency, onlyEmpty, targetFields, extractMode, parseLimit, skipThreshold, forceRefresh, processJob]);
+  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, concurrency, onlyEmpty, targetFields, selectedFieldIds, extractMode, parseLimit, skipThreshold, forceRefresh, processJob]);
 
   const runPreExtract = useCallback(async () => {
     if (!tableId || !attachFieldId) { Toast.warning({ content: '请先选择数据表和附件字段' }); return; }
@@ -1116,7 +1118,7 @@ export default function App() {
       if (!customModel.trim()) { Toast.warning({ content: '请填写自定义模型名' }); return; }
       PROVIDERS.custom.baseUrl = customBaseUrl.trim();
     }
-    const effectiveFields = targetFields;
+    const effectiveFields = (selectedFieldIds && selectedFieldIds.size) ? targetFields.filter((f) => selectedFieldIds.has(f.fieldId)) : targetFields;
     if (!effectiveFields.length) { Toast.warning({ content: '当前表没有可提取的文本字段' }); return; }
     saveCfg(provider, apiKey, provider === 'custom' ? customModel : model, onlyEmpty);
     setPrerunning(true);
@@ -1152,7 +1154,7 @@ export default function App() {
     } finally {
       setPrerunning(false);
     }
-  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, concurrency, onlyEmpty, targetFields, extractMode, parseLimit, processJob]);
+  }, [tableId, attachFieldId, apiKey, model, customBaseUrl, customModel, concurrency, onlyEmpty, targetFields, selectedFieldIds, extractMode, parseLimit, processJob]);
 
 
   const doneCount = recs.filter((r) => r.status === 'done').length;
@@ -1423,14 +1425,44 @@ export default function App() {
       </Form>
 
       {targetFields.length > 0 && (
-        <Collapsible title={`将提取全部 ${targetFields.length} 个字段（${extractMode === 'all' ? '快速模式' : extractMode === 'eco' ? '省费用模式' : extractMode === 'chunk' ? '分批模式' : '精读模式'}）`} style={{ margin: '6px 0' }}>
+        <Collapsible
+          title={
+            <span>
+              提取字段：{selectedFieldIds && selectedFieldIds.size ? `已选 ${selectedFieldIds.size}/${targetFields.length} 个` : `全部 ${targetFields.length} 个`}
+              （{extractMode === 'all' ? '快速模式' : extractMode === 'eco' ? '省费用模式' : extractMode === 'chunk' ? '分批模式' : '精读模式'}）
+            </span>
+          }
+          style={{ margin: '6px 0' }}
+        >
+          <div style={{ margin: '4px 0 8px', display: 'flex', gap: 12 }}>
+            <a style={{ fontSize: 12, cursor: 'pointer' }} onClick={() => setSelectedFieldIds(new Set(targetFields.map((f) => f.fieldId)))}>全选</a>
+            <a style={{ fontSize: 12, cursor: 'pointer' }} onClick={() => setSelectedFieldIds(null)}>全不选（=全部提取）</a>
+          </div>
           <ul style={{ margin: 4, paddingLeft: 18, maxHeight: 180, overflowY: 'auto', color: '#555' }}>
-            {targetFields.map((f) => (
-              <li key={f.fieldId}>
-                <b>{f.name}</b>
-                {f.description ? ` — ${f.description}` : '（无描述，按字段名提取）'}
-              </li>
-            ))}
+            {targetFields.map((f) => {
+              const checked = !selectedFieldIds || selectedFieldIds.has(f.fieldId);
+              return (
+                <li key={f.fieldId}>
+                  <Checkbox
+                    checked={checked}
+                    onChange={(e) => {
+                      const on = (e.target as any).checked;
+                      setSelectedFieldIds((prev) => {
+                        const base = prev ?? new Set(targetFields.map((x) => x.fieldId));
+                        const next = new Set(base);
+                        if (on) next.add(f.fieldId); else next.delete(f.fieldId);
+                        // 全部勾上等价于未筛选
+                        if (next.size === targetFields.length) return null;
+                        return next;
+                      });
+                    }}
+                  >
+                    <b>{f.name}</b>
+                    {f.description ? ` — ${f.description}` : '（无描述，按字段名提取）'}
+                  </Checkbox>
+                </li>
+              );
+            })}
           </ul>
         </Collapsible>
       )}
