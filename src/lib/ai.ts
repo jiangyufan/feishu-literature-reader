@@ -1509,7 +1509,9 @@ async function deepseekTranscribeFile(
   signal?.addEventListener('abort', onAbort);
   const timer = setTimeout(() => ctrl.abort(), 600000); // 长文献转录 10 分钟上限
   try {
-    const res = await fetch(`${PROVIDERS.deepseek.baseUrl}/chat/completions`, {
+    // 注意：file_id 引用按官方文档示例使用根路径 /chat/completions（无 /v1），
+    // 与普通文本对话（PROVIDERS 配置的 /v1）不同；官方 curl 示例即此地址
+    const res = await fetch('https://api.deepseek.com/chat/completions', {
       method: 'POST',
       signal: ctrl.signal,
       headers: {
