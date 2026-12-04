@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.26.1';
+const APP_VER = 'v6.26.2';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -534,10 +534,12 @@ export default function App() {
             setState({ status: 'generating', message: `DeepSeek 直读完成（约 ${dsPages} 页），继续 AI 提取` });
           } catch (e: any) {
             if (e?.name === 'AbortError') throw e;
-            trace(`⚠ ${job.name}：DeepSeek 直读失败（${String(e?.message || e).slice(0, 140)}），回退到逐页视觉转录兜底`);
+            const fallbackMsg = String(e?.message || e).slice(0, 180);
+            trace(`⚠ ${job.name}：DeepSeek 直读失败（${fallbackMsg}），回退到逐页视觉转录兜底`);
+            setState({ status: 'generating', message: `DeepSeek 直读失败（${fallbackMsg}），已自动回退 OCR 兜底` });
             const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model) || opts.model;
             const { text: ocrText, pages: ocrTotal, failPages } = await ocrPdfPages(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, (p, total) => {
-              setState({ status: 'generating', message: `OCR 兜底：${visionModel} 转录第 ${p}/${total} 页…` });
+              setState({ status: 'generating', message: `直读失败已回退 · OCR 兜底：${visionModel} 转录第 ${p}/${total} 页…` });
             });
             trace(`▷ ${job.name}：OCR 兜底完成 ${ocrTotal} 页（失败 ${failPages}）/ ${(ocrText.length / 10000).toFixed(1)} 万字符`);
             if (ocrText.trim().length < 50) throw new Error(`DeepSeek 直读与 OCR 兜底均失败：${String(e?.message || e).slice(0, 120)}`);
