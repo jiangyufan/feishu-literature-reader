@@ -12,8 +12,9 @@ import {
   Collapsible,
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { parsePdf, assessTextQuality, TextQuality } from './lib/pdf';
+import { parsePdf, assessTextQuality, TextQuality, getPdfPageCount } from './lib/pdf';
 import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, isBaseInfoFieldName } from './lib/ai';
+import { trace, setTraceHook } from './lib/trace';
 
 type RecState = {
   recordId: string;
@@ -34,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.24.5';
+const APP_VER = 'v6.25.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -315,6 +316,16 @@ export default function App() {
   // v6.23：扫描件 OCR 兜底——拦截待确认任务（纯扫描 PDF 无文本层时触发）
   const ocrPendingRef = useRef<{ resolve: (v: boolean) => void } | null>(null);
   const [ocrPrompt, setOcrPrompt] = useState<{ recordName: string; pages: number; visionModel: string } | null>(null);
+  // v6.25.0：运行日志（调试阶段全链路可见）
+  const [runLog, setRunLog] = useState<string[]>([]);
+  const logRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setTraceHook((line) => setRunLog((prev) => [...prev.slice(-199), line]));
+    return () => setTraceHook(null);
+  }, []);
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [runLog]);
 
 
   // 初始化：加载表列表与保存的配置
@@ -410,6 +421,7 @@ export default function App() {
     const setState = (patch: Partial<RecState>) =>
       setRecs((prev) => prev.map((r) => (r.recordId === job.recordId ? { ...r, ...patch } : r)));
     const key = cacheKey(job.recordId, job.token);
+    trace(`▶ ${job.name}：开始处理（${opts.write ? '批量提取' : '后台预提取'}，模型 ${opts.model}）`);
     // 1) 缓存命中 → 完整命中秒出；部分命中（如旧版快速模式只缓存了核心字段）→ 只补提缺失字段
     let partialCached: Record<string, string> | null = null;
     let partialMissing: TargetField[] | null = null;
@@ -445,10 +457,15 @@ export default function App() {
     }
     // 2) 全量流水线
     try {
-      setState({ status: 'downloading', message: '下载附件' });
+      // ===== 阶段 1：下载附件 =====
+      const dlT0 = Date.now();
+      setState({ status: 'downloading', message: '下载附件…' });
+      trace(`▷ ${job.name}：开始下载附件`);
       const urls = await table.getCellAttachmentUrls([job.token as string], attachFieldId, job.recordId);
       if (!urls?.length) throw new Error('获取附件链接失败');
       const blob = await (await fetch(urls[0])).blob();
+      trace(`▷ ${job.name}：附件下载完成 ${((blob.size || 0) / 1024 / 1024).toFixed(2)} MB / ${((Date.now() - dlT0) / 1000).toFixed(1)}s，类型 ${blob.type || '未知'}`);
+      // ===== 阶段 2：解析 PDF（含整档看门狗，卡死自动转 OCR） =====
       setState({ status: 'parsing', message: '解析 PDF…' });
       const buf = await blob.arrayBuffer();
       // v6.23.2：pdf.js 会把传入的 ArrayBuffer 转移给 Worker（detach），
@@ -456,23 +473,50 @@ export default function App() {
       // （v6.23.0~6.23.1 的 "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer" 崩溃根因）
       const parseBuf = buf.slice(0);   // 喂给 parsePdf（会被 detach）
       const mainBuf = buf;             // 喂给 OCR 渲染（内部再做 data.slice(0) 克隆，自身不 detach）
-      // v6.24.4：解析阶段接入中止信号 + 页级进度 + 卡死超时（pdf.js 挂起不再无提示卡死）
+      // v6.24.4：解析阶段接入中止信号 + 页级进度；v6.25.0 追加整档看门狗
       const parseState = { msg: '解析 PDF…' };
       const parseTimer = setInterval(() => {
-        setState({ status: 'parsing', message: `${parseState.msg}（卡住超过 15 秒会自动跳过该页）` });
+        setState({ status: 'parsing', message: `${parseState.msg}（单页卡住超 15 秒会自动跳过）` });
       }, 3000);
       let text: string, pages: number, truncated: boolean;
+      let parseFatal = false; // 看门狗触发/文档打开失败等致命解析错误
       try {
-        ({ text, pages, truncated } = await parsePdf(parseBuf, {
-          maxChars: opts.parseLimit || 100000000,
-          signal: ac.signal,
-          onProgress: (p, total) => { parseState.msg = `解析 PDF：第 ${p}/${total} 页`; },
-        }));
+        trace(`▷ ${job.name}：开始本地解析 PDF（pdf.js）`);
+        // 整档看门狗：pdf.js 在跨域 iframe 的假 Worker 模式下可能整体挂起且不起任何定时器回调，
+        // 这里用独立的轻量确认循环检测"进度 90 秒无变化"→ 判定卡死，中断解析转 OCR
+        const wd = { lastTick: Date.now(), lastPage: 0, fired: false };
+        const wdTimer = setInterval(() => {
+          const idleMs = Date.now() - wd.lastTick;
+          if (idleMs > 90000 && !wd.fired) {
+            wd.fired = true;
+            trace(`⚠ 解析看门狗：进度已 ${((Date.now() - wd.lastTick) / 1000).toFixed(0)}s 无变化（停在 ${wd.lastPage || '第 1 页前'}），判定 pdf.js 卡死`);
+          }
+        }, 5000);
+        const tickWd = (p: number) => { wd.lastTick = Date.now(); wd.lastPage = p; };
+        try {
+          ({ text, pages, truncated } = await parsePdf(parseBuf, {
+            maxChars: opts.parseLimit || 100000000,
+            signal: ac.signal,
+            onProgress: (p, total) => {
+              tickWd(p);
+              parseState.msg = `解析 PDF：第 ${p}/${total} 页`;
+            },
+          }));
+        } finally {
+          clearInterval(wdTimer);
+        }
+        trace(`▷ ${job.name}：本地解析完成 ${pages} 页 / ${text.length.toLocaleString()} 字符${truncated ? '（已截断）' : ''}`);
+      } catch (e: any) {
+        if (e?.name === 'AbortError') throw e;
+        parseFatal = true;
+        text = ''; pages = 0; truncated = false;
+        trace(`⚠ ${job.name}：本地解析失败：${String(e?.message || e).slice(0, 160)} → 转入 OCR 兜底`);
       } finally { clearInterval(parseTimer); }
       // v6.23.1：文本层为空 → 不再直接拒绝。硅基流动平台自动选中免费 OCR 专用模型，其余平台弹确认
       let workText = text;
       let ocrUsed = false;
-      if (workText.trim().length < 50) {
+      if (parseFatal || workText.trim().length < 50) {
+        if (!parseFatal) trace(`▷ ${job.name}：文本层仅 ${workText.trim().length} 字符，判定为扫描件/无文本层 PDF`);
         const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model);
         if (!visionModel) {
           throw new Error('PDF 无文本层（纯扫描件），且当前平台没有已知的 OCR/视觉模型。请在模型列表中选择一个 OCR 或 Vision 模型后重试。');
@@ -480,6 +524,7 @@ export default function App() {
         // 硅基流动的 OCR 专用模型免费 → 全自动直接转录，不打扰用户；其余平台弹一次确认
         const freeAuto = opts.provider === 'siliconflow' && (visionModel.startsWith('PaddlePaddle/') || visionModel === 'deepseek-ai/DeepSeek-OCR');
         if (!freeAuto) {
+          trace(`▷ ${job.name}：等待用户确认 OCR（模型 ${visionModel}）`);
           const goOn = await new Promise<boolean>((resolve) => {
             ocrPendingRef.current = { resolve };
             setOcrPrompt({ recordName: job.name, pages: 0, visionModel });
@@ -489,15 +534,18 @@ export default function App() {
           if (!goOn) throw new Error('已按用户选择跳过该扫描件');
         }
         setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 逐页转录中…` });
+        const ocrT0 = Date.now();
         // mainBuf 本体未被 parsePdf detach，OCR 渲染内部会再做克隆，双重保险
         const { text: ocrText, pages: ocrTotal, failPages } = await ocrPdfPages(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, (p, total) => {
           setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 转录第 ${p}/${total} 页…` });
         });
+        trace(`▷ ${job.name}：OCR 完成 ${ocrTotal} 页（失败 ${failPages}）/ ${((Date.now() - ocrT0) / 1000).toFixed(1)}s / ${(ocrText.length / 10000).toFixed(1)} 万字符`);
         setState({ status: 'generating', message: `OCR 完成：${ocrTotal} 页（失败 ${failPages}），继续 AI 提取` });
         if (ocrText.trim().length < 50) throw new Error(`OCR 转录结果为空（${ocrTotal} 页，失败 ${failPages}），可能 OCR 模型不可用或图像无法解析`);
         workText = ocrText;
         ocrUsed = true;
       }
+      trace(`▷ ${job.name}：文本就绪（${ocrUsed ? 'OCR 转录' : '原生文本层'}，${workText.length.toLocaleString()} 字符），开始字段提取`);
       setParsedChars(workText.length);
       const quality = assessTextQuality(workText);
       setTextQuality(quality);
@@ -535,6 +583,7 @@ export default function App() {
       const fmFast = extractFrontMatter(workText);
       const refBlockFast = extractReferencesBlock(workText);
       if (workText.trim().length >= 3000 && extractList.length <= 12) {
+        trace(`[快速通道] 本地 frontMatter 解析：题目${fmFast.titleCn ? '✓' : '✗'} 英文题${fmFast.titleEn ? '✓' : '✗'} 作者${fmFast.authors ? '✓' : '✗'} 年份${fmFast.year ? '✓' : '✗'} 期刊${fmFast.journal ? '✓' : '✗'} 摘要${fmFast.abstract ? '✓' : '✗'} 关键词${fmFast.keywords ? '✓' : '✗'} References${refBlockFast ? '✓' : '✗'}`);
         const fastFilled: Record<string, string> = {};
         // frontMatter 字段 → 表字段 映射（含中英文题目互译场景：中文题目由英文翻译由 AI 负责，这里只在 frontMatter 已带中文时直接回填）
         for (const tf of extractList) {
@@ -593,6 +642,7 @@ export default function App() {
         }
         const fastKeys = Object.keys(fastFilled);
         if (fastKeys.length) {
+          trace(`[快速通道] 本地回填 ${fastKeys.length} 字段：${fastKeys.join('、')}`);
           // 快速通道结果写入主 fields 集合并缓存（guardVer 直接信任：本地解析不涉及 AI 编造）
           setCache(key, fastFilled);
           // 把已填好的字段从 extractList 中剔除，仅让 AI 提剩余
@@ -618,7 +668,7 @@ export default function App() {
       let segInfo = '';
       const timer = setInterval(() => {
         const sec = Math.round((Date.now() - startedAt) / 1000);
-        setState({ status: 'generating', message: `AI 生成中${segInfo ? `（${segInfo}）` : ''} · 已 ${sec} 秒` });
+        setState({ status: 'generating', message: `AI 生成中${segInfo ? `（${segInfo}）` : ''} · 已 ${sec} 秒 · 详见下方运行日志` });
       }, 3000);
       let extractResult: ExtractResult;
       try {
@@ -627,6 +677,7 @@ export default function App() {
       const fields = extractResult.fields;
       const referencesText = extractResult.referencesText;
       let raws = extractResult.raws;
+      trace(`[提取] AI 阶段结束：拿到 ${Object.keys(fields).length}/${extractList.length} 字段（${((Date.now() - startedAt) / 1000).toFixed(1)}s）`);
       // v6.20.6：精读/写表前读取表格里已有的 baseInfo，用于校验上下文
       let tableBaseInfoForJob = '';
       try {
@@ -671,6 +722,7 @@ export default function App() {
         const invalidMsg = retryInvalid.length ? `${retryInvalid.length} 个无效` : '';
         const recheckMsg = retryRecheck.length ? `${retryRecheck.length} 个待复核` : '';
         setState({ status: 'generating', message: `精读重试中（${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')}：${retryFields.map((f) => f.name).join('、')}），耗时与字段数成正比…` });
+        trace(`[精读] 触发复核：${[invalidMsg, recheckMsg].filter(Boolean).join(' + ')} → ${retryFields.map((f) => f.name).join('、')}`);
         try {
           const r2 = await extractFieldsAuto(workText, retryFields, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal, 'single', undefined, opts.concurrency);
           const retryReferencesText = r2.referencesText || referencesText || '';
@@ -823,6 +875,8 @@ export default function App() {
         if (w.echoCount) parts.push(`过滤回声 ${w.echoCount}`);
         if (w.existingCount) parts.push(`已有跳过 ${w.existingCount}`);
         if (w.failCount) parts.push(`失败 ${w.failCount}：${w.failedFields.join('、')}`);
+        if (w.clearedCount) parts.push(`清理旧垃圾 ${w.clearedCount}`);
+        trace(`[写表] ${job.name}：${parts.join('，')}`);
         setState({ status: 'done', message: `[${APP_VER}] ${parts.join('，')}，耗时 ${elapsedStr}`, successCount: w.successCount, failCount: w.failCount });
       } else {
         setState({ status: 'done', message: `已缓存 · 共 ${Object.keys(mergedFields).length} 字段（本次新提 ${Object.keys(fields).length}），耗时 ${elapsedStr}`, successCount: Object.keys(mergedFields).length });
@@ -830,10 +884,12 @@ export default function App() {
     } catch (e: any) {
       if (e?.name === 'AbortError') { setState({ status: 'error', message: '已停止' }); return; }
       const errMsg = String(e?.message || e);
+      trace(`✗ ${job.name}：流程异常：${errMsg.slice(0, 200)}`);
       // v6.14：网络层瞬时错误（Failed to fetch 等，附件下载和 AI 调用都可能撞上）自动重试 1 次，
       // 避免整条记录因一次网络波动全军覆没（实测案例：记录整行 0 字段 + "Failed to fetch"）
       if (!opts._retried && /failed to fetch|networkerror|load failed|timed?\s*out|network/i.test(errMsg)) {
         setState({ status: 'pending', message: '网络波动，5 秒后自动重试本条记录…' });
+        trace(`↻ ${job.name}：网络波动，5 秒后自动重试`);
         setTimeout(() => { processJob(job, table, ac, { ...opts, _retried: true }); }, 5000);
         return;
       }
@@ -1029,6 +1085,18 @@ export default function App() {
           </div>
         </Collapsible>
       )}
+      {runLog.length > 0 && (
+        <Collapsible title={`运行日志（${runLog.length} 条·调试阶段全链路可见）`} defaultOpen style={{ marginTop: 6 }}>
+          <div
+            ref={logRef}
+            style={{ fontSize: 12, color: '#444', background: '#f4f6f8', padding: 8, borderRadius: 6, maxHeight: 260, overflow: 'auto', whiteSpace: 'pre-wrap', fontFamily: 'Menlo, Consolas, monospace', lineHeight: 1.6 }}
+          >
+            {runLog.map((l, i) => (
+              <div key={i} style={{ color: l.includes('✗') || l.includes('失败') || l.includes('超时') || l.includes('⚠') ? '#c0392b' : l.includes('✓') || l.includes('完成') ? '#1e7e34' : '#444' }}>{l}</div>
+            ))}
+          </div>
+        </Collapsible>
+      )}
       <Form labelPosition="top" style={{ marginTop: 10 }}>
         <Form.Slot label="数据表">
           <Select
@@ -1104,7 +1172,7 @@ export default function App() {
           <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连（v6.3 修复）。但注意：Kimi 的 /v1/files 上传与读取接口因 CORS 无法在前端直连，本插件仍用浏览器解析 + 模型提取；且 Kimi 模型解码慢（实测约 3 分钟/批），追求速度建议切换到「硅基流动 + DeepSeek-V4-Flash」。" />
         )}
         {provider === 'deepseek' && (
-          <Banner type="info" closeIcon={null} description="DeepSeek 官方接口浏览器可直连（v6.24.3 实测 CORS 放行）。deepseek-flash 原生多模态：文字版 PDF 走本地解析→对话提取；扫描件自动用同款模型看图转录（原生视觉，免装 OCR 单独模型）。价格参考：deepseek-flash 约每百万 token 输入 $0.15~0.30，峰值时段（工作日 9-18 点北京时间）为 2 倍。" />
+          <Banner type="info" closeIcon={null} description="DeepSeek 官方接口浏览器可直连（v6.24.3 实测 CORS 放行）。deepseek-flash 原生多模态：文字版 PDF 走本地解析→对话提取；扫描件自动用同款模型看图转录（原生视觉，免装 OCR 单独模型）。价格参考：deepseek-flash 约每百万 token 输入 $0.15~0.30，峰值时段（工作日 9-18 点北京时间）为 2 倍。调试：下方「运行日志」实时显示下载、解析、OCR、每次 AI 请求的耗时与错误。" />
         )}
         <Form.Slot label="提取模式">
           <Select

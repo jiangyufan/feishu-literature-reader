@@ -1,5 +1,6 @@
 // AI 生成层：支持多平台 OpenAI 兼容接口
 import { semanticSegment } from './pdf';
+import { trace } from './trace';
 
 export interface TargetField {
   name: string;       // 字段名
@@ -1318,50 +1319,69 @@ async function callVisionOnce(
     Authorization: `Bearer ${cfg.apiKey}`,
   };
   if (provider.extraHeaders) Object.assign(headers, provider.extraHeaders);
-  const res = await fetch(`${provider.baseUrl}/chat/completions`, {
-    method: 'POST',
-    signal,
-    headers,
-    body: JSON.stringify({
-      model: cfg.model,
-      max_tokens: 8192,
-      temperature: 0.1,
-      ...(cfg.provider === 'kimi' ? { reasoning_effort: 'low' } : {}),
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'image_url', image_url: { url: pageDataUrl } },
-            {
-              type: 'text',
-              text:
-                `你是专业的文献数字化 OCR 引擎。请逐字转录这张文献页面图像中的全部文字内容，用于后续学术字段提取。\n` +
-                `要求：\n` +
-                `- 严格转录图中出现的文字，必须保持原文的段落顺序和换行结构；\n` +
-                `- 表格按行转录，单元格之间用" | "分隔；\n` +
-                `- 公式可用行内文字近似（如 CO2 浓度、P < 0.05），不要输出 LaTeX 源码；\n` +
-                `- 页眉页脚的期刊名/页码/水印杂讯请跳过，只转录正文主体；\n` +
-                `- 图像模糊或无法辨认的字用 ▢ 占位，严禁猜测补全、严禁自己编造内容；\n` +
-                `- 数学上下标字符（如⁠m²、CO₂）转成普通形式（m2、CO2）。\n` +
-                (hint ? `- 补充提示：${hint}\n` : '') +
-                `直接输出转录文本，不要输出任何解释、前后言或 markdown 代码块标记。`,
-            },
-          ],
-        },
-      ],
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    const lower = body.toLowerCase();
-    const out: any = new Error(`OCR 接口错误 ${res.status}: ${body.slice(0, 300)}`);
-    // 复用既有的错误分类：上下文/尺寸超长 → 降分辨率重试；限流 → 长退避
-    out.isContextLength = /context|token|length|too long|maximum|exceed|413|image|size|dimension/i.test(lower);
-    throw out;
+  const t0 = Date.now();
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => ctrl.abort(), 120000); // 视觉转录单页 2 分钟超时
+  try {
+    const res = await fetch(`${provider.baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers,
+      body: JSON.stringify({
+        model: cfg.model,
+        max_tokens: 8192,
+        temperature: 0.1,
+        ...(cfg.provider === 'kimi' ? { reasoning_effort: 'low' } : {}),
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'image_url', image_url: { url: pageDataUrl } },
+              {
+                type: 'text',
+                text:
+                  `你是专业的文献数字化 OCR 引擎。请逐字转录这张文献页面图像中的全部文字内容，用于后续学术字段提取。\n` +
+                  `要求：\n` +
+                  `- 严格转录图中出现的文字，必须保持原文的段落顺序和换行结构；\n` +
+                  `- 表格按行转录，单元格之间用" | "分隔；\n` +
+                  `- 公式可用行内文字近似（如 CO2 浓度、P < 0.05），不要输出 LaTeX 源码；\n` +
+                  `- 页眉页脚的期刊名/页码/水印杂讯请跳过，只转录正文主体；\n` +
+                  `- 图像模糊或无法辨认的字用 ▢ 占位，严禁猜测补全、严禁自己编造内容；\n` +
+                  `- 数学上下标字符（如m²、CO₂）转成普通形式（m2、CO2）。\n` +
+                  (hint ? `- 补充提示：${hint}\n` : '') +
+                  `直接输出转录文本，不要输出任何解释、前言或 markdown 代码块标记。`,
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      const lower = body.toLowerCase();
+      const out: any = new Error(`OCR 接口错误 ${res.status}: ${body.slice(0, 300)}`);
+      // 复用既有的错误分类：上下文/尺寸超长 → 降分辨率重试；限流 → 长退避
+      out.isContextLength = /context|token|length|too long|maximum|exceed|413|image|size|dimension/i.test(lower);
+      trace(`[OCR] ${hint || '转录'} HTTP ${res.status}（${((Date.now() - t0) / 1000).toFixed(1)}s）：${out.message.slice(0, 160)}`);
+      throw out;
+    }
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content ?? '';
+    const sec = ((Date.now() - t0) / 1000).toFixed(1);
+    trace(`[OCR] ${hint || '转录'} 完成：${String(content).trim().length} 字 / ${sec}s`);
+    return stripThinkTags(String(content).trim());
+  } catch (e: any) {
+    if (e?.name === 'AbortError' && !signal?.aborted) {
+      trace(`[OCR] ${hint || '转录'} 请求超时中止（>120s 无响应）`);
+      throw new Error(`OCR 请求超时（超过 120 秒无响应）：${cfg.model}`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content ?? '';
-  return stripThinkTags(String(content).trim());
 }
 
 /**
@@ -1389,27 +1409,33 @@ export async function ocrPdfPages(
       if (signal?.aborted) return;
       const p = next++;
       let pageText = '';
+      const pageT0 = Date.now();
       for (let attempt = 0; attempt <= 2 && !pageText; attempt++) {
         try {
           // v6.23.2：renderPageImages 内部已对 data 做克隆（不 detach 调用方 buffer），此处直接传
           const pages = await renderPageImages(data, [p], attempt === 0 ? 2.2 : 1.4);
           if (!pages.length) break;
+          if (attempt > 0) trace(`[OCR] 第 ${p} 页第 ${attempt + 1} 次尝试（分辨率 ${attempt === 1 ? 2.2 : 1.4}x）`);
           const t = await callVisionOnce(pages[0].dataUrl, `这是第 ${p}/${total} 页`, cfg, signal);
           if (t && t.length > 2) pageText = t;
         } catch (e: any) {
           if (e?.name === 'AbortError') throw e;
           if (isRateLimitError(e)) {
+            trace(`[OCR] 第 ${p} 页限流，退避 ${3000 * Math.pow(2, attempt) / 1000}s 后重试`);
             await new Promise((r) => setTimeout(r, 3000 * Math.pow(2, attempt)));
           } else if (!e?.isContextLength && attempt < 2) {
+            trace(`[OCR] 第 ${p} 页失败（${String(e?.message || e).slice(0, 120)}），1s 后重试`);
             await new Promise((r) => setTimeout(r, 1000));
           }
         }
       }
       if (pageText) {
         results.set(p, pageText);
+        trace(`[OCR] 第 ${p}/${total} 页 ✓（${((Date.now() - pageT0) / 1000).toFixed(1)}s 累计）`);
       } else {
         failPages += 1;
         results.set(p, `\n【第 ${p} 页 OCR 失败】\n`);
+        trace(`[OCR] 第 ${p}/${total} 页 ✗ 彻底失败（已重试 3 次）`);
       }
       onProgress?.(p, total);
     }
@@ -1504,37 +1530,61 @@ async function callOnce(
   };
   if (provider.extraHeaders) Object.assign(headers, provider.extraHeaders);
 
-  const res = await fetch(`${provider.baseUrl}/chat/completions`, {
-    method: 'POST',
-    signal,
-    headers,
-    body: JSON.stringify({
-      model: cfg.model,
-      max_tokens: 16384,
-      // v6.24.2：Kimi K3.1 Pro 默认 reasoning_effort=max，思考 token 按输出价计费，
-      // 字段提取任务调为 low，成本和时间都大幅下降；准确性由校验+精读重试层兜底
-      ...(cfg.provider === 'kimi' ? { reasoning_effort: 'low' } : {}),
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ],
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    const lower = body.toLowerCase();
-    // v6.22：区分错误类型，供上层决定重试策略
-    // - contextLength：请求体/上下文超长 → 需要缩小文本后重试（降级阶梯）
-    // - rateLimit：平台限流 → 需要长退避等待后重试
-    // - 其余：普通错误 → 短间隔重试
-    const isContextLength = /context|token|length|too long|maximum|exceed|413|request entity/i.test(lower);
-    const err: any = new Error(`AI 接口错误 ${res.status}: ${body.slice(0, 300)}`);
-    err.isContextLength = isContextLength;
-    throw err;
+  // v6.25.0：AI 请求 5 分钟硬超时——之前 DeepSeek 官方偶发请求挂起时 UI 无限等待且无任何反馈
+  const t0 = Date.now();
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => ctrl.abort(), 300000);
+  const tag = deep ? `精读「${fields[0].name}」` : `批量×${fields.length}（${fields.map((f) => f.name).slice(0, 3).join('、')}${fields.length > 3 ? '…' : ''}）`;
+  let res: Response;
+  try {
+    res = await fetch(`${provider.baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers,
+      body: JSON.stringify({
+        model: cfg.model,
+        max_tokens: 16384,
+        // v6.24.2：Kimi K3.1 Pro 默认 reasoning_effort=max，思考 token 按输出价计费，
+        // 字段提取任务调为 low，成本和时间都大幅下降；准确性由校验+精读重试层兜底
+        ...(cfg.provider === 'kimi' ? { reasoning_effort: 'low' } : {}),
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+      }),
+    });
+  } catch (e: any) {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    if (e?.name === 'AbortError' && !signal?.aborted) {
+      trace(`[AI] ${tag} 请求超时中止（>300s 无响应）`);
+      throw new Error(`AI 请求超时（超过 5 分钟无响应），已中止本次调用。可在「运行日志」里确认前几次调用是否成功。`);
+    }
+    trace(`[AI] ${tag} 网络错误：${String(e?.message || e).slice(0, 160)}`);
+    throw e;
   }
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content ?? '';
-  if (deep) {
+  try {
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      const lower = body.toLowerCase();
+      // v6.22：区分错误类型，供上层决定重试策略
+      // - contextLength：请求体/上下文超长 → 需要缩小文本后重试（降级阶梯）
+      // - rateLimit：平台限流 → 需要长退避等待后重试
+      // - 其余：普通错误 → 短间隔重试
+      const isContextLength = /context|token|length|too long|maximum|exceed|413|request entity/i.test(lower);
+      const err: any = new Error(`AI 接口错误 ${res.status}: ${body.slice(0, 300)}`);
+      err.isContextLength = isContextLength;
+      trace(`[AI] ${tag} HTTP ${res.status}（${((Date.now() - t0) / 1000).toFixed(1)}s）${isContextLength ? '【上下文超长，将缩短文本重试】' : ''}：${body.slice(0, 120)}`);
+      throw err;
+    }
+    const data = await res.json();
+    const sec = ((Date.now() - t0) / 1000).toFixed(1);
+    const usageStr = data?.usage ? ` · tokens ${data.usage.prompt_tokens ?? '?'}/${data.usage.completion_tokens ?? '?'}` : '';
+    trace(`[AI] ${tag} 完成：${sec}s${usageStr}`);
+    const content = data?.choices?.[0]?.message?.content ?? '';
+    if (deep) {
     // v6.20.5：精读模式返回值统一清洗字段名前缀/套话，避免"Based on..., the title is:"污染
     let v = stripThinkTags(content.trim());
     v = stripFieldNamePrefix(fields[0].name, v);
@@ -1560,6 +1610,10 @@ async function callOnce(
   const fieldsResult = parseFieldsJson(content);
   if (fieldsResult._error) throw new Error(fieldsResult._error);
   return { fields: fieldsResult, usage: data?.usage, raw: content };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 /** 提取模式：all=全部字段一次提取（快）；chunk=每批7个（均衡）；single=单字段逐个（最准、最慢） */
@@ -1615,6 +1669,7 @@ export async function extractFields(
             return sv.trim() && !isEmptyValue(sv);
           });
           if (!gotAny && ratio !== DEGRADE_RATIOS[DEGRADE_RATIOS.length - 1]) {
+            trace(`[提取] 批次「${chunk.map((f) => f.name).join('、')}」返回全空，降级到 ${(ratio * 100).toFixed(0)}% 文本重试`);
             await new Promise((res) => setTimeout(res, 800));
             break; // 换更小的比例重来
           }
@@ -1629,20 +1684,24 @@ export async function extractFields(
           lastError = e instanceof Error ? e : new Error(String(e));
           if (e?.isContextLength) {
             ctxAttempt += 1;
+            trace(`[提取] 批次「${chunk.map((f) => f.name).join('、')}」上下文超长，缩短文本重试（第 ${ctxAttempt} 次）`);
             break; // 换更小的文本比例重试
           }
           if (attempt < 2) {
             const delay = isRateLimitError(e) ? 3000 * Math.pow(2, attempt) : 1000;
+            trace(`[提取] 批次「${chunk.map((f) => f.name).join('、')}」失败：${lastError.message.slice(0, 120)}，${delay / 1000}s 后重试`);
             await new Promise((res) => setTimeout(res, delay));
           }
         }
       }
     }
+    trace(`[提取] 批次「${chunk.map((f) => f.name).join('、')}」彻底失败（降级阶梯用尽）`);
     return false;
   };
 
   // 并行执行批次（single 模式默认 8 并发，与 all 模式总耗时接近但准确率更高；用户可通过 concurrency 调低避免 TPM）
   const CONCURRENCY = Math.max(1, Math.min(16, concurrency || (mode === 'single' ? 8 : 4)));
+  trace(`[提取] 开始：${mode === 'all' ? '全部一次' : mode === 'chunk' ? '分批×5' : '精读（单字段）'}，${fields.length} 字段 / ${chunks.length} 批，并发 ${CONCURRENCY}，文本 ${(text.length / 10000).toFixed(1)} 万字符`);
   let next = 0;
   const workers = Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, async () => {
     while (next < chunks.length) {
@@ -1691,6 +1750,7 @@ export async function extractFieldsAuto(
   // 不会出现表格横跨两个自然段落而被拦腰截断的情况。
   const totalPages = Math.max(1, Math.ceil(text.length / 3000)); // 粗估页数，仅用于页码标注
   const segs = semanticSegment(text, totalPages);
+  trace(`[提取] 全文 ${(text.length / 10000).toFixed(1)} 万字符超单段上限，语义切分为 ${segs.length} 段逐段提取`);
 
   const merged: Record<string, string> = {};
   const raws: string[] = [];
@@ -1709,6 +1769,7 @@ export async function extractFieldsAuto(
     });
     if (!missing.length) break;
 
+    trace(`[提取] 第 ${si + 1}/${segs.length} 段（${segs[si].pageStart}-${segs[si].pageEnd} 页）：提取 ${missing.length} 个缺失字段`);
     const r = await extractFields(segs[si].segment, missing, cfg, signal, mode, concurrency);
     Object.assign(merged, r.fields);
     raws.push(...r.raws.map((s) => `【第 ${si + 1}/${segs.length} 段，第 ${segs[si].pageStart}-${segs[si].pageEnd} 页】\n${s}`));
