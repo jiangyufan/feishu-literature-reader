@@ -1521,6 +1521,10 @@ async function deepseekTranscribeFile(
       body: JSON.stringify({
         model: cfg.model,
         max_tokens: 16384,
+        // v6.26.4 关键修复：deepseek-flash 思考 token 计入 max_tokens。
+        // 实测：默认思考模式下转录请求先消耗上万思考 token，16384 预算耗尽 → content 为空
+        // （状态行显示「Files API 转录结果为空」）。reasoning_effort:none 实测立即输出正文。
+        reasoning_effort: 'none',
         messages: [
           {
             role: 'user',
@@ -1551,8 +1555,12 @@ async function deepseekTranscribeFile(
     const data = await res.json();
     const content = String(data?.choices?.[0]?.message?.content ?? '').trim();
     const sec = ((Date.now() - t0) / 1000).toFixed(1);
+    const reasoningTokens = data?.usage?.completion_tokens_details?.reasoning_tokens;
+    if (content.length < 50) {
+      trace(`[Files] 转录返回 content ${content.length} 字符（reasoning_tokens=${reasoningTokens ?? '?'}，finish=${data?.choices?.[0]?.finish_reason}）`);
+      throw new Error(`Files API 转录结果过短（${content.length} 字符，思考消耗 ${reasoningTokens ?? '?'} tokens，finish=${data?.choices?.[0]?.finish_reason}）`);
+    }
     trace(`[Files] 全文转录完成：${content.length.toLocaleString()} 字符 / ${sec}s（替代逐页 OCR）`);
-    if (content.length < 50) throw new Error('Files API 转录结果为空');
     return stripThinkTags(content);
   } catch (e: any) {
     if (e?.name === 'AbortError' && !signal?.aborted) {
