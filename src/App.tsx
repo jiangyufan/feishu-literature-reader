@@ -37,7 +37,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.29.0';
+const APP_VER = 'v6.29.2';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -1403,7 +1403,7 @@ export default function App() {
           />
         </Form.Slot>
         <Checkbox checked={onlyEmpty} onChange={(e) => setOnlyEmpty((e.target as any).checked)}>
-          仅补提空字段（只提取表里空/无效的字段，已生成的不重提不覆盖；“无”“很抱歉…”等无效值会自动重提覆盖）
+          仅补提空字段（只提取表里空/无效/之前失败的字段，已生成的不重提不覆盖；“无”“很抱歉…”等无效值会自动重提覆盖）
         </Checkbox>
         <Checkbox checked={forceRefresh} onChange={(e) => setForceRefresh((e.target as any).checked)}>
           强制重新提取（重新调 AI 全部再提一遍：忽略本地缓存 + 覆盖已有内容）
