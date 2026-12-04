@@ -1446,6 +1446,139 @@ export async function ocrPdfPages(
   const text = ordered.join('\n').replace(/\n{4,}/g, '\n\n\n');
   return { text, pages: total, ocrPages: total - failPages, failPages };
 }
+
+// ========== v6.26.0：DeepSeek 官方 Files API 直读（扫描件跳过逐页 OCR） ==========
+// 官方 2026-11-13 上线文档解析：POST /files 上传 PDF（purpose=text_recognition），
+// 服务端完成解析（含扫描件 OCR，$0.225/千页）。拿到 file_id 后在 chat/completions 里
+// 以 {"type":"file","file_id":...} 消息引用，让 deepseek-flash 一次性输出全文转录文本，
+// 拼成伪全文后管线照旧。浏览器直连 CORS 已实测放行（v6.24.3）。
+
+/**
+ * 把 PDF 上传到 DeepSeek Files API 并等服务端解析完成，返回 file_id。
+ * 上传接口会在解析完成后才响应（可能几十秒），timeout 覆盖完整时长。
+ */
+async function deepseekUploadFile(
+  data: ArrayBuffer,
+  cfg: AiConfig,
+  signal?: AbortSignal
+): Promise<string> {
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => ctrl.abort(), 300000); // 上传+服务端解析最长等 5 分钟
+  const t0 = Date.now();
+  try {
+    const fd = new FormData();
+    fd.append('purpose', 'text_recognition'); //purpose 必须在 file 之前（官方要求）
+    fd.append('file', new Blob([data], { type: 'application/pdf' }), 'literature.pdf');
+    const res = await fetch('https://api.deepseek.com/files', {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: { Authorization: `Bearer ${cfg.apiKey}` },
+      body: fd,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      trace(`[Files] 上传失败 HTTP ${res.status}（${((Date.now() - t0) / 1000).toFixed(1)}s）：${body.slice(0, 160)}`);
+      throw new Error(`DeepSeek 文件上传失败 ${res.status}: ${body.slice(0, 200)}`);
+    }
+    const obj = await res.json();
+    trace(`[Files] 上传+解析完成：file_id=${String(obj.id).slice(0, 24)}… / ${((Date.now() - t0) / 1000).toFixed(1)}s / ${((obj.bytes || 0) / 1024 / 1024).toFixed(2)} MB`);
+    return String(obj.id);
+  } catch (e: any) {
+    if (e?.name === 'AbortError' && !signal?.aborted) {
+      trace('[Files] 上传超时中止（>300s）');
+      throw new Error('DeepSeek 文件上传超时（超过 5 分钟无响应）');
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/** 通过 chat/completions 引用 file_id，让模型输出 PDF 全文转录（一次调用替代逐页 OCR） */
+async function deepseekTranscribeFile(
+  fileId: string,
+  cfg: AiConfig,
+  signal?: AbortSignal
+): Promise<string> {
+  const t0 = Date.now();
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => ctrl.abort(), 600000); // 长文献转录 10 分钟上限
+  try {
+    const res = await fetch(`${PROVIDERS.deepseek.baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: cfg.model,
+        max_tokens: 16384,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'file', file_id: fileId },
+              {
+                type: 'text',
+                text:
+                  `请把这份文献 PDF 的全部文字内容完整转录为纯文本。\n` +
+                  `要求：\n` +
+                  `- 保持原文的段落顺序与阅读顺序，按页输出，每页开头写一行"【第 N 页】"；\n` +
+                  `- 表格按行转录，单元格之间用" | "分隔；\n` +
+                  `- 标题、作者、摘要、关键词、正文、图注、参考文献列表全部保留，不要概括、不要省略；\n` +
+                  `- 页眉页脚的期刊名/页码/水印杂讯请跳过；\n` +
+                  `- 数学公式用行内文字近似（如 CO2 浓度、P < 0.05），不要输出 LaTeX；\n` +
+                  `- 直接输出转录文本，不要任何解释、前言或 markdown 代码块标记。`,
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      trace(`[Files] 转录失败 HTTP ${res.status}（${((Date.now() - t0) / 1000).toFixed(1)}s）：${body.slice(0, 160)}`);
+      throw new Error(`DeepSeek 文件转录失败 ${res.status}: ${body.slice(0, 200)}`);
+    }
+    const data = await res.json();
+    const content = String(data?.choices?.[0]?.message?.content ?? '').trim();
+    const sec = ((Date.now() - t0) / 1000).toFixed(1);
+    trace(`[Files] 全文转录完成：${content.length.toLocaleString()} 字符 / ${sec}s（替代逐页 OCR）`);
+    if (content.length < 50) throw new Error('Files API 转录结果为空');
+    return stripThinkTags(content);
+  } catch (e: any) {
+    if (e?.name === 'AbortError' && !signal?.aborted) {
+      trace('[Files] 转录超时中止（>600s）');
+      throw new Error('DeepSeek 文件转录超时（超过 10 分钟无响应）');
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
+ * v6.26.0：DeepSeek 官方直读管线——上传 PDF → 服务端解析 → file_id → 一次转录全文。
+ * 扫描件/文字版都适用；与旧的逐页 OCR 相比：不渲染图像、不受页数并发限制、解析费用 $0.225/千页。
+ */
+export async function deepseekFileRead(
+  data: ArrayBuffer,
+  cfg: AiConfig,
+  signal?: AbortSignal
+): Promise<{ text: string; pages: number }> {
+  trace('[Files] 走 DeepSeek 官方文件解析：上传后由服务端解析（含扫描件 OCR），跳过逐页转录');
+  const fileId = await deepseekUploadFile(data, cfg, signal);
+  const text = await deepseekTranscribeFile(fileId, cfg, signal);
+  const pages = (text.match(/【第 \d+ 页】/g) || []).length;
+  return { text: text.replace(/\n{4,}/g, '\n\n\n'), pages };
+}
 // ========== 提取管线 ==========
 
 /** 调用单次 chat/completions 提取一批字段

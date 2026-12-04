@@ -13,7 +13,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { parsePdf, assessTextQuality, TextQuality, getPdfPageCount } from './lib/pdf';
-import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, isBaseInfoFieldName } from './lib/ai';
+import { extractFieldsAuto, extractFrontMatter, extractReferencesBlock, PROVIDERS, ProviderId, TargetField, ExtractMode, ExtractResult, isDescriptionEcho, isFieldValueValid, isTitleField, isChineseTitleField, isKeywordField, isAbstractField, isRelatedWorkField, isAuthorField, isYearField, isJournalField, sanitizeAuthorValue, sanitizeJournalValue, normalizeYearValue, isAcademicDialogueField, isBaseInfoField, looksLikeFabrication, looksLikeBaseInfoDump, normalizeSpecialFieldValue, titleNeedsRecheck, TITLE_GUARD_VER, modelLabel, stripThinkTags, stripFieldNamePrefix, hardRejectGarbage, sanitizeMonographRelatedWork, sanitizeKeywordValue, removeRepeatedSegment, isLikelyForeignTitle, looksLikeDialogueCrossTalk, isEnglishTitleField, isEmptyValue, pickVisionModel, ocrPdfPages, deepseekFileRead, isBaseInfoFieldName } from './lib/ai';
 import { trace, setTraceHook } from './lib/trace';
 
 type RecState = {
@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.25.1';
+const APP_VER = 'v6.26.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -517,40 +517,65 @@ export default function App() {
         text = ''; pages = 0; truncated = false;
         trace(`⚠ ${job.name}：本地解析失败：${String(e?.message || e).slice(0, 160)} → 转入 OCR 兜底`);
       } finally { clearInterval(parseTimer); }
-      // v6.23.1：文本层为空 → 不再直接拒绝。硅基流动平台自动选中免费 OCR 专用模型，其余平台弹确认
+      // v6.26.0：文本层为空 → 不再逐页 OCR 兜底。DeepSeek 官方直接走 Files API（服务端解析，扫描件也吃）；
+      // 硅基流动自动选中免费 OCR 模型全自动转录；其余平台仍弹一次确认。
       let workText = text;
       let ocrUsed = false;
       if (parseFatal || workText.trim().length < 50) {
         if (!parseFatal) trace(`▷ ${job.name}：文本层仅 ${workText.trim().length} 字符，判定为扫描件/无文本层 PDF`);
-        const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model);
-        if (!visionModel) {
-          throw new Error('PDF 无文本层（纯扫描件），且当前平台没有已知的 OCR/视觉模型。请在模型列表中选择一个 OCR 或 Vision 模型后重试。');
-        }
-        // 硅基流动的 OCR 专用模型免费 → 全自动直接转录，不打扰用户；其余平台弹一次确认
-        const freeAuto = opts.provider === 'siliconflow' && (visionModel.startsWith('PaddlePaddle/') || visionModel === 'deepseek-ai/DeepSeek-OCR');
-        if (!freeAuto) {
-          trace(`▷ ${job.name}：等待用户确认 OCR（模型 ${visionModel}）`);
-          // v6.25.1：等待确认时主状态必须明确提示（此前停在"解析 PDF…"让人误以为又卡死了）
-          setState({ status: 'parsing', message: `⚠ 等待确认：检测到扫描件，请在上方橙色横幅点击「开始 OCR 转录」或「跳过该记录」` });
-          const goOn = await new Promise<boolean>((resolve) => {
-            ocrPendingRef.current = { resolve };
-            setOcrPrompt({ recordName: job.name, pages: 0, visionModel });
+        // DeepSeek 官方：PDF 原文件直接上传，服务端解析（原生支持扫描件），跳过逐页 OCR
+        if (opts.provider === 'deepseek') {
+          setState({ status: 'generating', message: 'DeepSeek 文件解析：上传 PDF 由服务端直读（扫描件可用）…' });
+          try {
+            const { text: dsText, pages: dsPages } = await deepseekFileRead(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, ac.signal);
+            if (dsText.trim().length < 50) throw new Error('Files API 转录结果为空');
+            workText = dsText;
+            ocrUsed = true;
+            setState({ status: 'generating', message: `DeepSeek 直读完成（约 ${dsPages} 页），继续 AI 提取` });
+          } catch (e: any) {
+            if (e?.name === 'AbortError') throw e;
+            trace(`⚠ ${job.name}：DeepSeek 直读失败（${String(e?.message || e).slice(0, 140)}），回退到逐页视觉转录兜底`);
+            const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model) || opts.model;
+            const { text: ocrText, pages: ocrTotal, failPages } = await ocrPdfPages(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, (p, total) => {
+              setState({ status: 'generating', message: `OCR 兜底：${visionModel} 转录第 ${p}/${total} 页…` });
+            });
+            trace(`▷ ${job.name}：OCR 兜底完成 ${ocrTotal} 页（失败 ${failPages}）/ ${(ocrText.length / 10000).toFixed(1)} 万字符`);
+            if (ocrText.trim().length < 50) throw new Error(`DeepSeek 直读与 OCR 兜底均失败：${String(e?.message || e).slice(0, 120)}`);
+            workText = ocrText;
+            ocrUsed = true;
+          }
+        } else {
+          const visionModel = pickVisionModel({ provider: opts.provider, apiKey: opts.apiKey, model: opts.model }, opts.model);
+          if (!visionModel) {
+            throw new Error('PDF 无文本层（纯扫描件），且当前平台没有已知的 OCR/视觉模型。请在模型列表中选择一个 OCR 或 Vision 模型后重试。');
+          }
+          // v6.26.0：三家平台扫描件全部自动处理，不再弹窗打断——
+          // 硅基流动：免费 OCR 专用模型逐页转录；Kimi：k3.1-pro 原生视觉直接看图（无需单独 OCR 模型）；
+          // DeepSeek 走不到这里（上方 Files API 分支）。仅自定义平台（模型能力未知）保留人工确认。
+          const freeAuto = opts.provider !== 'custom';
+          if (!freeAuto) {
+            trace(`▷ ${job.name}：等待用户确认 OCR（模型 ${visionModel}）`);
+            setState({ status: 'parsing', message: `⚠ 等待确认：检测到扫描件，请在上方橙色横幅点击「开始 OCR 转录」或「跳过该记录」` });
+            const goOn = await new Promise<boolean>((resolve) => {
+              ocrPendingRef.current = { resolve };
+              setOcrPrompt({ recordName: job.name, pages: 0, visionModel });
+            });
+            setOcrPrompt(null);
+            ocrPendingRef.current = null;
+            if (!goOn) throw new Error('已按用户选择跳过该扫描件');
+          }
+          setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 逐页转录中…` });
+          const ocrT0 = Date.now();
+          // mainBuf 本体未被 parsePdf detach，OCR 渲染内部会再做克隆，双重保险
+          const { text: ocrText, pages: ocrTotal, failPages } = await ocrPdfPages(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, (p, total) => {
+            setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 转录第 ${p}/${total} 页…` });
           });
-          setOcrPrompt(null);
-          ocrPendingRef.current = null;
-          if (!goOn) throw new Error('已按用户选择跳过该扫描件');
+          trace(`▷ ${job.name}：OCR 完成 ${ocrTotal} 页（失败 ${failPages}）/ ${((Date.now() - ocrT0) / 1000).toFixed(1)}s / ${(ocrText.length / 10000).toFixed(1)} 万字符`);
+          setState({ status: 'generating', message: `OCR 完成：${ocrTotal} 页（失败 ${failPages}），继续 AI 提取` });
+          if (ocrText.trim().length < 50) throw new Error(`OCR 转录结果为空（${ocrTotal} 页，失败 ${failPages}），可能 OCR 模型不可用或图像无法解析`);
+          workText = ocrText;
+          ocrUsed = true;
         }
-        setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 逐页转录中…` });
-        const ocrT0 = Date.now();
-        // mainBuf 本体未被 parsePdf detach，OCR 渲染内部会再做克隆，双重保险
-        const { text: ocrText, pages: ocrTotal, failPages } = await ocrPdfPages(mainBuf, { provider: opts.provider, apiKey: opts.apiKey, model: visionModel }, ac.signal, (p, total) => {
-          setState({ status: 'generating', message: `OCR 兜底：${visionModel.split('/').pop()} 转录第 ${p}/${total} 页…` });
-        });
-        trace(`▷ ${job.name}：OCR 完成 ${ocrTotal} 页（失败 ${failPages}）/ ${((Date.now() - ocrT0) / 1000).toFixed(1)}s / ${(ocrText.length / 10000).toFixed(1)} 万字符`);
-        setState({ status: 'generating', message: `OCR 完成：${ocrTotal} 页（失败 ${failPages}），继续 AI 提取` });
-        if (ocrText.trim().length < 50) throw new Error(`OCR 转录结果为空（${ocrTotal} 页，失败 ${failPages}），可能 OCR 模型不可用或图像无法解析`);
-        workText = ocrText;
-        ocrUsed = true;
       }
       trace(`▷ ${job.name}：文本就绪（${ocrUsed ? 'OCR 转录' : '原生文本层'}，${workText.length.toLocaleString()} 字符），开始字段提取`);
       setParsedChars(workText.length);
@@ -1179,7 +1204,7 @@ export default function App() {
           <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连（v6.3 修复）。但注意：Kimi 的 /v1/files 上传与读取接口因 CORS 无法在前端直连，本插件仍用浏览器解析 + 模型提取；且 Kimi 模型解码慢（实测约 3 分钟/批），追求速度建议切换到「硅基流动 + DeepSeek-V4-Flash」。" />
         )}
         {provider === 'deepseek' && (
-          <Banner type="info" closeIcon={null} description="DeepSeek 官方接口浏览器可直连（v6.24.3 实测 CORS 放行）。deepseek-flash 原生多模态：文字版 PDF 走本地解析→对话提取；扫描件自动用同款模型看图转录（原生视觉，免装 OCR 单独模型）。价格参考：deepseek-flash 约每百万 token 输入 $0.15~0.30，峰值时段（工作日 9-18 点北京时间）为 2 倍。调试：下方「运行日志」实时显示下载、解析、OCR、每次 AI 请求的耗时与错误。" />
+          <Banner type="info" closeIcon={null} description="DeepSeek 官方（v6.26.0）：文字版 PDF 本地解析后交 deepseek-flash 提取；扫描件自动上传官方 Files API 服务端直读（原生支持扫描件，无需逐页转录），失败才回退逐页视觉转录。调试：下方「运行日志」实时显示每一步耗时与错误。" />
         )}
         <Form.Slot label="提取模式">
           <Select
