@@ -118,10 +118,18 @@ const SILICONFLOW_MODELS = [
 ];
 
 // Kimi 官方可用模型（用户 Key 实测有权限的）
+// 2026-12-04 按官方定价页核对：K3.1 Pro 为当前旗舰（1M 上下文、原生视觉理解、比上代 K3 便宜 35%）。
+// ⚠️ 官方公告：K2 系列将于 12 月底全线下线，保留在列表中仅为提示存量用户迁移。
 const KIMI_MODELS = [
+  // 当前旗舰·默认选中（排第一）
+  'kimi-k3.1-pro',
+  // 同款高速版：速度约 3 倍，输入/输出价格 2 倍
+  'kimi-k3.1-pro-highspeed',
+  // 上代旗舰
+  'kimi-k3',
+  // ⚠️ K2 系列 12 月底下线
   'kimi-k2.6',
   'kimi-k2.7-code',
-  'kimi-k3',
 ];
 
 export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
@@ -167,7 +175,12 @@ export function modelLabel(m: string): string {
   if (m === 'XingChenAGI/Xing4.1-Preview') return `${m}（国产算力·长程任务）`;
   // Hy4-preview：平台公告 2026-12-07 下线，明确提示避免误选
   if (m === 'tencent/Hy4-preview') return `${m}（⚠️ 平台公告 12-07 下线，请尽快切换）`;
-  // 所有 Kimi K2/K3 系模型实测解码慢（单批 14.7万字符约 3 分钟），一律标注
+  // v6.24.2：Kimi K3.1 系列（2026-12 官方定价页核对）
+  if (m === 'kimi-k3.1-pro') return `${m}（新旗舰·1M上下文·比K3便宜35%·推荐）`;
+  if (m === 'kimi-k3.1-pro-highspeed') return `${m}（旗舰高速版·速度约3倍·价格2倍）`;
+  if (m === 'kimi-k3') return `${m}（上代旗舰·输入¥20/输出¥100 每百万token）`;
+  if (m === 'kimi-k2.6' || m === 'kimi-k2.7-code') return `${m}（⚠️ 平台公告12月底下线，请迁移K3.1 Pro）`;
+  // 其余 Kimi 系模型实测解码慢（单批 14.7万字符约 3 分钟），一律标注
   if (/kimi/i.test(m)) return `${m}（实测慢·约 3 分钟/批，建议用硅基流动 + DeepSeek-V4-Flash）`;
   // 混元翻译模型专长翻译，提醒不适合通用文献提取
   if (m === 'tencent/Hunyuan-MT-7B') return `${m}（翻译专用，不建议做提取）`;
@@ -1291,6 +1304,7 @@ async function callVisionOnce(
       model: cfg.model,
       max_tokens: 8192,
       temperature: 0.1,
+      ...(cfg.provider === 'kimi' ? { reasoning_effort: 'low' } : {}),
       messages: [
         {
           role: 'user',
@@ -1475,6 +1489,9 @@ async function callOnce(
     body: JSON.stringify({
       model: cfg.model,
       max_tokens: 16384,
+      // v6.24.2：Kimi K3.1 Pro 默认 reasoning_effort=max，思考 token 按输出价计费，
+      // 字段提取任务调为 low，成本和时间都大幅下降；准确性由校验+精读重试层兜底
+      ...(cfg.provider === 'kimi' ? { reasoning_effort: 'low' } : {}),
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
