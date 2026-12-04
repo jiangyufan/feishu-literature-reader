@@ -35,7 +35,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.28.0';
+const APP_VER = 'v6.28.1';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -288,7 +288,7 @@ export default function App() {
   const [customBaseUrl, setCustomBaseUrl] = useState('');
   const [customModel, setCustomModel] = useState('');
   // 请求并发数：TPM 配额低时调小，speed trade-off
-  const [concurrency, setConcurrency] = useState<number>(4);
+  const [concurrency, setConcurrency] = useState<number>(3);
   // 解析字符数统计（调试用）
   const [parsedChars, setParsedChars] = useState<number | null>(null);
   // 最近一次解析的文本质量诊断 + 样本（调试用）
@@ -1023,8 +1023,9 @@ export default function App() {
       // v6.28.0：记录级并行——多记录同时处理（默认 2，上限 4）。
       // 单条记录内部的 AI 字段提取已有并发设置；这里是把"下载→解析→OCR→AI→写回"整条流水线并行开多条，
       // 记录间互不依赖、缓存按记录隔离，AI 调用次数不变、费用不变，只是总耗时大幅下降。
-      const RECORD_CONC = Math.max(1, Math.min(4, concurrency >= 8 ? 4 : concurrency >= 4 ? 3 : concurrency >= 2 ? 2 : 1));
-      trace(`[批量] 共 ${jobs.length} 条待处理记录，记录级并行 ${RECORD_CONC}`);
+      // v6.28.1：记录级并行度直接=用户选的"同时提取篇数"（不再间接推导）
+      const RECORD_CONC = Math.max(1, Math.min(8, concurrency));
+      trace(`[批量] 共 ${jobs.length} 条待处理记录，同时提取 ${RECORD_CONC} 篇`);
       let rNext = 0;
       const recordWorker = async () => {
         while (rNext < jobs.length) {
@@ -1068,8 +1069,9 @@ export default function App() {
       setRecs(jobs);
       if (!jobs.length) { Toast.warning({ content: '未找到带附件的记录' }); setPrerunning(false); return; }
       // v6.28.0：预提取同样支持记录级并行（跟随并发设置推导，与正式提取一致）
-      const RECORD_CONC = Math.max(1, Math.min(4, concurrency >= 8 ? 4 : concurrency >= 4 ? 3 : concurrency >= 2 ? 2 : 1));
-      trace(`[预提取] 共 ${jobs.length} 条记录，记录级并行 ${RECORD_CONC}`);
+      // v6.28.1：预提取同样直接使用用户选的"同时提取篇数"
+      const RECORD_CONC = Math.max(1, Math.min(8, concurrency));
+      trace(`[预提取] 共 ${jobs.length} 条记录，同时提取 ${RECORD_CONC} 篇`);
       let rNext = 0;
       const recordWorker = async () => {
         while (rNext < jobs.length) {
@@ -1305,16 +1307,18 @@ export default function App() {
             ]}
           />
         </Form.Slot>
-        <Form.Slot label="请求并发数（TPM 限流时调小）">
+        <Form.Slot label="同时提取篇数（多记录并行·兼费用与效率）">
           <Select
             value={concurrency}
             onChange={(v) => setConcurrency(v as number)}
             style={{ width: '100%' }}
             optionList={[
-              { label: '1（最慢·最不易触发 TPM）', value: 1 },
-              { label: '2（慢·保守）', value: 2 },
-              { label: '4（默认·平衡）', value: 4 },
-              { label: '8（快·易触发 TPM）', value: 8 },
+              { label: '1 篇（最稳·最省心·费用最低不易触发限流）', value: 1 },
+              { label: '2 篇（稳+快平衡）', value: 2 },
+              { label: '3 篇（默认·推荐·速度与限流风险的平衡点）', value: 3 },
+              { label: '4 篇（较快·平台限流宽松时用）', value: 4 },
+              { label: '6 篇（快·易触发 TPM 限流）', value: 6 },
+              { label: '8 篇（最快·需平台并发余量充足）', value: 8 },
             ]}
           />
         </Form.Slot>
