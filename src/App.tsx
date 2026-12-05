@@ -287,6 +287,8 @@ export default function App() {
   const [selectedFieldIds, setSelectedFieldIds] = useState<Set<string> | null>(null);
   const [provider, setProvider] = useState<ProviderId>('siliconflow');
   const [apiKey, setApiKey] = useState('');
+  // v6.31.0：每个平台独立保存 Key + 模型，切换平台自动带出对应密钥
+  const [providerKeys, setProviderKeys] = useState<Record<string, { apiKey: string; model: string }>>({});
   const [model, setModel] = useState(PROVIDERS.siliconflow.models[0]);
   // 自定义 OpenAI 兼容接口配置
   const [customBaseUrl, setCustomBaseUrl] = useState('');
@@ -353,6 +355,16 @@ export default function App() {
         setProvider(savedProvider);
       }
       if (saved.apiKey) setApiKey(saved.apiKey);
+      // v6.31.0：恢复分平台存储的 keys（含旧版单 Key 配置迁移：旧 apiKey/model 归入当时的 provider）
+      if (saved.providerKeys && typeof saved.providerKeys === 'object') {
+        const migrated: Record<string, { apiKey: string; model: string }> = { ...saved.providerKeys };
+        if (saved.apiKey && saved.provider && !migrated[saved.provider]) {
+          migrated[saved.provider] = { apiKey: saved.apiKey, model: saved.model || '' };
+        }
+        setProviderKeys(migrated);
+      } else if (saved.apiKey && saved.provider) {
+        setProviderKeys({ [saved.provider]: { apiKey: saved.apiKey, model: saved.model || '' } });
+      }
       // v6.25.1：模型必须随 provider 走——恢复配置时强制校验模型属于该 provider 的列表，
       // 不属于就直接落回该平台默认模型。此前截图出现过「平台=DeepSeek 官方，模型仍停留
       // 硅基流动 GLM-5.3-Flash」的错配组合，请求必然 404/400。
@@ -408,7 +420,19 @@ export default function App() {
   };
 
   const saveCfg = (p: ProviderId, k: string, m: string, oe: boolean) => {
-    const payload: any = { provider: p, apiKey: k, model: m, onlyEmpty: oe, concurrency, _cfgVer: CFG_VER };
+    // v6.31.0：把当前平台的 Key+模型 并入 providerKeys 快照，其他平台的保留不动
+    const nextKeys: Record<string, { apiKey: string; model: string }> = {
+      ...providerKeys,
+      [p]: { apiKey: k, model: m },
+    };
+    if (p === 'custom') {
+      nextKeys['custom'] = { apiKey: k, model: customModel || m };
+    }
+    setProviderKeys(nextKeys);
+    const payload: any = {
+      provider: p, apiKey: k, model: m, onlyEmpty: oe, concurrency,
+      providerKeys: nextKeys, _cfgVer: CFG_VER,
+    };
     if (p === 'custom') {
       payload.customBaseUrl = customBaseUrl;
       payload.customModel = customModel;
@@ -1256,22 +1280,34 @@ export default function App() {
             onChange={(v) => {
               const p = v as ProviderId;
               setProvider(p);
+              // v6.31.0：切换平台时自动带出该平台保存过的 Key 和模型——
+              // 无保存记录才落回默认模型并要求重新填写 Key
+              const savedForP = providerKeys[p];
               if (p === 'custom') {
-                // 切换到自定义：保持已有自定义模型名，若无则清空
                 setModel(customModel || '');
+                if (savedForP?.apiKey && !apiKey.startsWith('sk-')) setApiKey(savedForP.apiKey);
               } else {
-                setModel(PROVIDERS[p].models[0]);
+                const nextModel = savedForP?.model && PROVIDERS[p].models.includes(savedForP.model)
+                  ? savedForP.model
+                  : PROVIDERS[p].models[0];
+                setModel(nextModel);
+                setApiKey(savedForP?.apiKey || '');
               }
+              setTestResults(null);
             }}
             style={{ width: '100%' }}
             optionList={Object.entries(PROVIDERS).map(([k, p]) => ({ label: p.label, value: k }))}
           />
         </Form.Slot>
-        <Form.Slot label={`${PROVIDERS[provider].label} API Key`}>
+        <Form.Slot label={`${PROVIDERS[provider].label} API Key${providerKeys[provider]?.apiKey ? '（已保存该平台密钥，切换自动带回）' : ''}`}>
           <Input
             mode="password"
             value={apiKey}
-            onChange={(v) => setApiKey(v)}
+            onChange={(v) => {
+              setApiKey(v);
+              // v6.31.0：Key 输入即实时归入当前平台的独立存储（含模型），防止切换丢失未点保存的输入
+              setProviderKeys((prev) => ({ ...prev, [provider]: { apiKey: v, model: provider === 'custom' ? (customModel || model) : model } }));
+            }}
             placeholder={PROVIDERS[provider].apiKeyPlaceholder}
           />
           <div style={{ marginTop: 6 }}>
