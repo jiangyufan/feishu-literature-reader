@@ -37,7 +37,7 @@ const CACHE_PREFIX = 'litcache:';
 // 配置版本：v6.9（=2）起"仅补提空字段"默认改为不勾选，旧存储只恢复 API 配置、不再恢复旧勾选状态
 const CFG_VER = 2;
 // 面板版本号（显示在标题 + 写入每条记录的完成/失败消息，便于从导出截图追溯实际运行的代码版本）
-const APP_VER = 'v6.29.2';
+const APP_VER = 'v6.30.0';
 // 缓存结构版本：v6.14（=3）起缓存只存有效值；旧结构缓存（无 cacheVer 或版本更低）整体作废，
 // 根除"历史污染值长年留在缓存里 → 写不进（被校验拦）也清不掉（被 hasNew 误判为有值）"的死锁。
 const CACHE_VER = 14;
@@ -1166,7 +1166,7 @@ export default function App() {
 
   return (
     <main style={{ padding: 12, fontSize: 13 }}>
-      <h4 style={{ margin: '0 0 8px' }}>📚 文献批量阅读器 <span style={{ fontSize: 12, color: '#999', fontWeight: 400 }}>{APP_VER}</span></h4>
+      <h4 style={{ margin: '0 0 8px' }}>📄 智能文档提取器 <span style={{ fontSize: 12, color: '#999', fontWeight: 400 }}>{APP_VER}</span><span style={{ fontSize: 11, color: '#aaa', fontWeight: 400 }}>（支持论文/合同/报告/图片等任意文档）</span></h4>
       {ocrPrompt && (
         <Banner
           type="warning"
@@ -1340,11 +1340,12 @@ export default function App() {
           )}
         </Form.Slot>
         {provider === 'kimi' && (
-          <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连（v6.3 修复）。Kimi 模型解码慢（k3.1-pro 实测约 3 分钟/批），扫描件 OCR 逐页转录也会比较久——纯速度优先建议切「硅基流动 + DeepSeek-V4-Flash」或「DeepSeek 官方」（扫描件走 Files API 服务端直读，无需逐页 OCR）。" />
+          <Banner type="info" closeIcon={null} description="Kimi 官方 chat 接口已可浏览器直连。k3.1-pro 解码较慢（约 3 分钟/批），扫描件 OCR 也会久——纯速度优先建议切「硅基流动 + DeepSeek-V4-Flash」或「DeepSeek 官方」（扫描件走 Files API 服务端直读，无需逐页 OCR）。" />
         )}
         {provider === 'deepseek' && (
-          <Banner type="info" closeIcon={null} description="DeepSeek 官方（v6.26.0）：文字版 PDF 本地解析后交 deepseek-flash 提取；扫描件自动上传官方 Files API 服务端直读（原生支持扫描件，无需逐页转录），失败才回退逐页视觉转录。调试：下方「运行日志」实时显示每一步耗时与错误。" />
+          <Banner type="info" closeIcon={null} description="DeepSeek 官方：文字版文档本地解析后交 deepseek-flash 提取；扫描件自动上传官方 Files API 服务端直读（无需逐页转录），失败才回退逐页视觉转录。调试：下方「运行日志」实时显示每一步耗时与错误。" />
         )}
+        <Banner type="info" closeIcon={null} description="通用提取：插件自动识别文档类型——论文文献启用学术规则包（题录结构化解析、References 校验等）；合同/报告/说明书等其他文档使用中性提取提示词。提取精度由字段描述的质量决定，描述写得越具体，结果越准。" />
         <Form.Slot label="提取模式">
           <Select
             value={extractMode}

@@ -2,7 +2,7 @@
   "name": "feishu-literature-reader",
   "version": "6.1.0",
   "type": "module",
-  "description": "文献批量阅读插件：多维表格附件 PDF → 本地解析 → AI 提取字段",
+  "description": "智能文档提取插件：多维表格附件（PDF/Word/图片等）→ 本地解析 → AI 按字段要求提取内容（支持论文/合同/报告等任意文档）",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",

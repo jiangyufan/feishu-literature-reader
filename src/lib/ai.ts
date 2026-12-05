@@ -361,6 +361,52 @@ export function isAcademicDialogueField(fieldName: string): boolean {
   return n.includes('学术对话') || n.includes('学术争鸣') || /academic\s*dialogue/i.test(n);
 }
 
+// ========== v6.30.0：文档领域检测（双信号条件激活学术规则包） ==========
+// 信号1：字段名/描述命中学术词
+// 信号2：文档内容命中学术特征（References/Abstract/DOI/et al.）
+// 任一命中 → academic；否则 → generic（通用文档：合同/报告/手册/病历等）
+
+/** 信号1：字段名或描述中是否含学术关键词 */
+export function looksAcademicByFields(fields: { name: string; description: string }[]): boolean {
+  const academicWords = [
+    '题目', '标题', '作者', '摘要', '关键词', '参考文献', '相关文献', '期刊', '学报',
+    '文献', '论文', '研究方法', '研究设计', '文献综述', 'DOI', 'ISSN', '卷期',
+    '学术对话', '研究结论', 'title', 'author', 'abstract', 'keyword', 'reference', 'journal',
+  ];
+  for (const f of fields) {
+    const combined = `${f.name} ${f.description}`.toLowerCase();
+    if (academicWords.some((w) => combined.includes(w.toLowerCase()))) return true;
+  }
+  return false;
+}
+
+/** 信号2：文档内容是否具有学术文档特征 */
+export function looksAcademicByText(text: string): boolean {
+  const sample = text.slice(-30000); // References 通常在文末
+  const head = text.slice(0, 5000);
+  if (/(?:^|\n)\s*(references|bibliography|参考文献|参考文獻)\s*(?:\r?\n)/im.test(sample)) return true;
+  if (/(?:^|\n)\s*abstract\s*[:：]?\s*(?:\r?\n)/im.test(head)) return true;
+  if (/10\.\d{4,9}\/[^\s]+/.test(text.slice(0, 20000))) return true;
+  if (/et\s+al\.?\s*[,，(（]/i.test(text.slice(0, 20000))) return true;
+  return false;
+}
+
+/** 综合判定：文档领域 */
+export type DocDomain = 'academic' | 'generic';
+export function detectDocDomain(fields: { name: string; description: string }[], text: string): DocDomain {
+  if (looksAcademicByFields(fields)) return 'academic';
+  if (looksAcademicByText(text)) return 'academic';
+  return 'generic';
+}
+
+/** 领域对应的系统提示词 + 文档称谓 */
+export function domainSystemPrompt(domain: DocDomain, textLength: number): string {
+  if (domain === 'academic') {
+    return `你是一位学术文献阅读助手。下面是一份文献（论文、专著或整本书）经解析得到的全文文本，共 ${textLength} 个字符，可能存在解析噪声。请基于文本内容如实作答，禁止编造文本中没有的信息。你没有联网能力，也不需要联网——所有答案都在文本里。`;
+  }
+  return `你是一位严谨的文档内容提取助手。下面是一份文档经解析得到的全文文本（可能是合同、法规、报告、说明书、新闻、图片转录文本等任意类型，共 ${textLength} 个字符，可能存在解析噪声）。请根据每个字段的要求，从材料中如实提取对应内容：字段值中的每个事实（名称/条款/数据/时间/金额等）都必须能在原文找到出处，严禁编造、严禁用外部知识补齐。你没有联网能力，也不需要联网——所有答案都在文本里。若某字段在材料中确实没有相关信息，只填 "未提及" 一个词。`;
+}
+
 /** 判断值是否是 AI 的"搜索式编造/操作指引"垃圾（如"根据您的要求，我通过“文章标题”搜索…"、"以下信息是虚构"）。
  *  与 isEmptyValue 的拒答词互补：这里抓的是"假装帮用户搜索/承认虚构/教用户怎么搜"的话术。 */
 export function looksLikeFabrication(v: string): boolean {
@@ -1187,8 +1233,8 @@ function sanitizeDescription(desc: string, fieldName: string): string {
   return s;
 }
 
-/** 动态构建提示词：把用户定义的字段名+描述一起传给 AI */
-function buildPrompt(text: string, fields: TargetField[]): { system: string; user: string } {
+/** 动态构建提示词：把用户定义的字段名+描述一起传给 AI；v6.30.0 支持领域自适应系统提示词 */
+function buildPrompt(text: string, fields: TargetField[], domain: DocDomain = 'academic'): { system: string; user: string } {
   const fieldList = fields.map((f, i) => {
     const desc = sanitizeDescription(f.description, f.name);
     return `${i + 1}. 字段名：${f.name}\n   要求：${desc}`;
@@ -1228,9 +1274,10 @@ function buildPrompt(text: string, fields: TargetField[]): { system: string; use
   const adRule = adFields.length
     ? `\n- ${adFields.map((f) => `「${f.name}」`).join('、')}：描述本文与哪些已有研究、理论、学者或学术流派形成对话、争议、延续或批评关系；可以写“本文延续了X学派对Y问题的讨论”“本文与Z研究在W观点上形成对话/分歧”。严禁把本研究自己的研究发现、未来方向、基础信息、核心论点、文献总结等内容当作学术对话填入；若文中没有明确学术对话语境，只填 "未提及"。`
     : '';
+  const user = `请从以下${domain === 'academic' ? '文献' : '文档'}全文中提取以下字段的内容，严格输出 JSON（不要任何多余说明、不要 markdown 代码块以外的内容）。\n\n【字段列表】每个条目第一行是字段名（JSON 键名必须严格使用该字段名），第二行是该字段的提取要求：\n${fieldList}\n\n要求：\n- 提取的内容必须真实来自【${domain === 'academic' ? '文献全文' : '文档全文'}】：字段值中的每个事实（人名/数据/结论/条款）都要能在原文中找到出处，严禁凭空编造或用外部知识补齐；\n- 所有字段值用简体中文填写（专有名词如人名/机构/期刊/法条等保留原文）；\n- 若某字段在文中确实无法确定，值填 "未提及"；\n- 严禁全部字段都填 "未提及"，必须先从文本中认真提取；\n- JSON 键名只能是上面【字段列表】里的字段名，不能是描述文本；\n- 字段值中严禁出现任何 [xxx]、「……」、「...」等占位符或模板残留；\n- 如果某个字段在文档中确实只有概括性描述、没有具体实质内容，请直接填 "未提及"，不要 Echo 原始描述。\n- 空值只能填 "未提及" 这一个词，严禁自己编造"未提供文档全文""无相关信息""文中未找到"之类的说明性文字作为字段值。\n- 内容要具体、有信息量：写出关键名称、数据、条款、对象、结论要点等细节，不要一句话空泛带过；字段要求里有字数上限的，在上限内尽量写充实。${etRule}${titleRule}${kwRule}${absRule}${journalRule}${rwRule}${adRule}\n\n【${domain === 'academic' ? '文献全文' : '文档全文'}】\n${text}`;
   return {
-    system: `你是一位学术文献阅读助手。下面是一份文献（论文、专著或整本书）经解析得到的全文文本，共 ${text.length} 个字符，可能存在解析噪声。请基于文本内容如实作答，禁止编造文本中没有的信息。你没有联网能力，也不需要联网——所有答案都在文本里。`,
-    user: `请从以下文献全文中提取以下字段的内容，严格输出 JSON（不要任何多余说明、不要 markdown 代码块以外的内容）。\n\n【字段列表】每个条目第一行是字段名（JSON 键名必须严格使用该字段名），第二行是该字段的提取要求：\n${fieldList}\n\n要求：\n- 提取的内容必须真实来自【文献全文】：字段值中的每个事实（人名/数据/结论）都要能在原文中找到出处，严禁凭空编造或用外部知识补齐；\n- 所有字段值用简体中文填写（英文标题/作者/期刊名等专有名词保留原文）；\n- 若某字段在文中确实无法确定，值填 "未提及"；\n- 严禁全部字段都填 "未提及"，必须先从文本中认真提取；\n- JSON 键名只能是上面【字段列表】里的字段名，不能是描述文本；\n- 字段值中严禁出现任何 [xxx]、「……」、「...」等占位符或模板残留；\n- 如果某个字段在文献中确实只有概括性描述、没有具体实质内容，请直接填 "未提及"，不要 Echo 原始描述。\n- 空值只能填 "未提及" 这一个词，严禁自己编造"未提供文献全文""无作者信息""文中未找到"之类的说明性文字作为字段值。\n- 内容要具体、有信息量：写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；字段要求里有字数上限的，在上限内尽量写充实。${etRule}${titleRule}${kwRule}${absRule}${journalRule}${rwRule}${adRule}\n\n【文献全文】\n${text}`,
+    system: domainSystemPrompt(domain, text.length),
+    user,
   };
 }
 
@@ -1839,19 +1886,24 @@ export function formatCost(cost: CostUsage): string {
 // ========== 提取管线 ==========
 
 /** 调用单次 chat/completions 提取一批字段
- * @param deep 精读模式：只提一个字段时，要求模型认真通读全文、严格按该字段提示词提取 */
+ * @param deep 精读模式：只提一个字段时，要求模型认真通读全文、严格按该字段提示词提取
+ * @param domain v6.30.0：文档领域（academic=学术规则包全开；generic=通用提示词，学术专项规则仅在字段名命中时挂载） */
 async function callOnce(
   text: string,
   fields: TargetField[],
   cfg: AiConfig,
   signal?: AbortSignal,
-  deep = false
+  deep = false,
+  domain: DocDomain = 'academic'
 ): Promise<{ fields: Record<string, string>; usage: any; raw: string }> {
   let system: string, user: string;
   if (deep && fields.length === 1) {
     const f = fields[0];
     const desc = sanitizeDescription(f.description, f.name);
-    system = `你是一位严谨的学术文献阅读助手。下面是一份文献经解析得到的全文文本（共 ${text.length} 个字符，可能有解析噪声）。请先认真通读整篇文献，再提取指定的这一个字段，严禁编造文本中没有的信息。重要：你只能输出该字段的值本身，不要输出字段名前缀（如「中文题目：」「Title:」「摘要：」），不要写任何解释、前言、总结、markdown 代码块。若确实无相关信息，只输出 "未提及" 一个词。`;
+    const docNoun = domain === 'academic' ? '文献' : '文档';
+    system = domain === 'academic'
+      ? `你是一位严谨的学术文献阅读助手。下面是一份文献经解析得到的全文文本（共 ${text.length} 个字符，可能有解析噪声）。请先认真通读整篇文献，再提取指定的这一个字段，严禁编造文本中没有的信息。重要：你只能输出该字段的值本身，不要输出字段名前缀（如「中文题目：」「Title:」「摘要：」），不要写任何解释、前言、总结、markdown 代码块。若确实无相关信息，只输出 "未提及" 一个词。`
+      : `你是一位严谨的文档内容提取助手。下面是一份文档经解析得到的全文文本（可能是合同、法规、报告、说明书等任意类型，共 ${text.length} 个字符，可能有解析噪声）。请先认真通读整篇文档，再严格按照该字段的要求提取指定的这一个字段——字段值中的每个事实（名称/条款/数据/时间/金额）都必须能在原文找到出处，严禁编造。重要：你只能输出该字段的值本身，不要输出字段名前缀，不要写任何解释、前言、总结、markdown 代码块。若确实无相关信息，只输出 "未提及" 一个词。`;
     const etRule = isEnglishTitleField(f.name)
       ? `\n- 特别规则：英文标题位于论文首页中作者姓名正上方的那一行英文（不是页面最顶部的期刊 logo/专题节点名/特刊名）。如果首页出现 "NODE \"...\"" / "SPECIAL ISSUE \"...\"" / "THEME \"...\"" / "COLLECTION \"...\"" 这类全大写或带引号的专题节点名，请跳过它，它不是论文标题。如果文献首页同时出现多种语言标题，取英文那一行；如果该文献本身没有英文（外文）标题（如纯中文论文、中文书籍），只填 "无" 一个词；有英文标题时必须保留英文原文，禁止翻译、禁止省略、禁止以"未提及"搪塞。在首页锚定文本中，作者名 "Marcel René Marburger" 正上方的 "Artistic intelligence vs. artificial intelligence" 就是英文标题。`
       : '';
@@ -1909,9 +1961,9 @@ async function callOnce(
         : '本字段所需信息（标题/作者/期刊/年份/摘要/关键词/基础信息）通常位于首页或正文前部，请优先在此范围内定位';
       anchorText = `\n\n【全文最开头 ${anchorLen} 字（${fieldHint}）】\n${text.slice(0, anchorLen)}`;
     }
-    user = `请从以下文献全文中，严格按下方要求提取唯一字段「${f.name}」的内容。\n\n【本字段的提取要求】\n${desc}\n\n提取规则：\n- 用简体中文填写（专有名词如作者/期刊/机构名保留原文）；\n- 必须先通读全文、定位与该字段相关的所有信息，再综合给出最准确、最完整的答案；\n- 内容要具体、有信息量，写出关键方法名、数据、对象、结论要点等细节，不要一句话空泛带过；\n- 若文中确实完全没有该字段相关信息，只填 "未提及" 一个词，严禁自己编造"未提供文献全文""文中未找到"等说明性文字；\n- 答案中严禁出现 [xxx]、「……」、「...」等占位符；\n- 直接输出该字段的值（一句话或一段，无需 JSON 包裹、无需重复字段名）。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${baseInfoRule}${anchorText}${adRule}\n\n【文献全文】\n${text}`;
+    user = `请从以下${docNoun}全文中，严格按下方要求提取唯一字段「${f.name}」的内容。\n\n【本字段的提取要求】\n${desc}\n\n提取规则：\n- 用简体中文填写（专有名词如人名/机构/期刊/法条名保留原文）；\n- 必须先通读全文、定位与该字段相关的所有信息，再综合给出最准确、最完整的答案；\n- 内容要具体、有信息量，写出关键方法名、数据、条款、对象、结论要点等细节，不要一句话空泛带过；\n- 若文中确实完全没有该字段相关信息，只填 "未提及" 一个词，严禁自己编造"未提供${docNoun}全文""文中未找到"等说明性文字；\n- 答案中严禁出现 [xxx]、「……」、「...」等占位符；\n- 直接输出该字段的值（一句话或一段，无需 JSON 包裹、无需重复字段名）。${etRule}${titleRule}${kwRule}${absRule}${rwRule}${baseInfoRule}${anchorText}${adRule}\n\n【${docNoun}全文】\n${text}`;
   } else {
-    ({ system, user } = buildPrompt(text, fields));
+    ({ system, user } = buildPrompt(text, fields, domain));
   }
   const provider = PROVIDERS[cfg.provider];
   const headers: Record<string, string> = {
@@ -2027,7 +2079,8 @@ export async function extractFields(
   signal?: AbortSignal,
   mode: ExtractMode = 'chunk',
   concurrency?: number,
-  cost?: { add: (usage: any) => void }
+  cost?: { add: (usage: any) => void },
+  domain: DocDomain = 'academic'
 ): Promise<ExtractResult & { usage: any }> {
   // v6.27.0：eco（省费用）与 all 一样把全部字段塞进一次调用，区别在于 eco 会在 App 层跳过高误报字段的精读复核
   const CHUNK = mode === 'all' || mode === 'eco' ? fields.length : mode === 'single' ? 1 : 5;
@@ -2054,7 +2107,7 @@ export async function extractFields(
       const useText = ratio >= 1 ? text : text.slice(0, Math.max(500, Math.floor(text.length * ratio)));
       for (let attempt = 0; attempt <= 2; attempt++) {
         try {
-          const r = await callOnce(useText, chunk, cfg, signal, deep);
+          const r = await callOnce(useText, chunk, cfg, signal, deep, domain);
           cost?.add(r.usage);
           // v6.22：结果全空也视为需要降级重试（模型可能因文本太长而放弃）
           const gotAny = Object.values(r.fields).some((v) => {
@@ -2127,15 +2180,19 @@ export async function extractFieldsAuto(
   mode: ExtractMode = 'chunk',
   onProgress?: (segIndex: number, segTotal: number) => void,
   concurrency?: number,
-  cost?: { add: (usage: any) => void }
+  cost?: { add: (usage: any) => void },
+  domain?: DocDomain
 ): Promise<ExtractResult> {
+  // v6.30.0：domain 未显式传入时自动检测（字段名信号 + 内容特征双信号）
+  const dom = domain ?? detectDocDomain(fields, text);
+  if (!domain) trace(`[领域] 自动检测：${dom === 'academic' ? '学术文献（规则包已启用）' : '通用文档（中性提示词）'}`);
   // v6.22：单段可容纳的阈值（低于此值直接整篇喂给模型，不做切分）
   const SINGLE_PASS_LIMIT = 80000;
 
   const referencesText = extractReferencesBlock(text);
 
   if (text.length <= SINGLE_PASS_LIMIT) {
-    const r = await extractFields(text, fields, cfg, signal, mode, concurrency, cost);
+    const r = await extractFields(text, fields, cfg, signal, mode, concurrency, cost, dom);
     return { fields: r.fields, raws: r.raws, referencesText };
   }
 
@@ -2164,7 +2221,7 @@ export async function extractFieldsAuto(
     if (!missing.length) break;
 
     trace(`[提取] 第 ${si + 1}/${segs.length} 段（${segs[si].pageStart}-${segs[si].pageEnd} 页）：提取 ${missing.length} 个缺失字段`);
-    const r = await extractFields(segs[si].segment, missing, cfg, signal, mode, concurrency, cost);
+    const r = await extractFields(segs[si].segment, missing, cfg, signal, mode, concurrency, cost, dom);
     Object.assign(merged, r.fields);
     raws.push(...r.raws.map((s) => `【第 ${si + 1}/${segs.length} 段，第 ${segs[si].pageStart}-${segs[si].pageEnd} 页】\n${s}`));
   }
